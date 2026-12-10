@@ -18,9 +18,9 @@ No backend, no build step at runtime — just WebGL2.
 
 ## Screenshots
 
-| A lahar following a drainage valley | The station guide |
+| A lahar following a drainage valley | A stratovolcano erupting on the glacier |
 | --- | --- |
-| ![Lahar](docs/lahar-valley.jpg) | ![Welcome](docs/welcome.jpg) |
+| ![Lahar](docs/lahar-valley.jpg) | ![Glacier eruption](docs/glacier-eruption.jpg) |
 
 ## Quick start
 
