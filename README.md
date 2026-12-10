@@ -6,6 +6,10 @@ No backend, no build step at runtime — just WebGL2.
 
 ![Vulcan eruption](docs/hero-eruption.jpg)
 
+## Why this exists
+
+Vulcan doubles as a capability demo. The station — scene, UI, tests and docs — was built in the [OpenCode](https://opencode.ai/) harness, and every model call ran fully locally on open-weights models: **Qwen4** served with **ninfer** on an RTX 4090 with 128 GB of RAM, with no hosted model in the loop. Some of the surface textures were generated with [Gamelabs Studio](https://gamelabstudio.co/tools/ai-game-asset-generator) through its [MCP server](https://github.com/macuseri686/gamelab-studio-mcp).
+
 ## Highlights
 
 - **Eight volcano archetypes** — stratovolcano, shield, caldera, cinder cone, fissure field, lava dome, submarine volcano and maar/tuff ring, each with its own formation sequence and eruption behaviour.
