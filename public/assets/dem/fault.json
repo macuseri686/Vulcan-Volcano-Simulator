@@ -1,0 +1,14 @@
+{
+  "id": "fault",
+  "width": 1536,
+  "height": 1536,
+  "span": 70000,
+  "offset": 1000,
+  "min": 88,
+  "max": 1369.1116963973855,
+  "site": {
+    "lat": 35.9,
+    "lon": -120.43
+  },
+  "source": "SRTMGL1 (NASA/USGS, public domain)"
+}

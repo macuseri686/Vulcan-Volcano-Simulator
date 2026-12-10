@@ -1,0 +1,14 @@
+{
+  "id": "glacier",
+  "width": 1536,
+  "height": 1536,
+  "span": 70000,
+  "offset": 1000,
+  "min": 321.2977331137729,
+  "max": 6163.692137820335,
+  "site": {
+    "lat": 63.15,
+    "lon": -150.95
+  },
+  "source": "SRTMGL1 (NASA/USGS, public domain)"
+}

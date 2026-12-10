@@ -1,0 +1,1422 @@
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import type { EnvironmentDef, Params, VolcanoType, VolcanoKind } from '../sim/data'
+import { ENV_BY_ID, TYPE_BY_ID } from '../sim/data'
+import { demSpan, loadDems } from '../sim/dem'
+import { loadCraterSurvey } from '../sim/craterSurvey'
+import { landCoverAt, loadLandCover } from '../sim/landcover'
+import { computeDerived, type Derived } from '../sim/physics'
+import { fissureTrace, WORLD_RADIUS } from '../sim/terrainMath'
+import type { Phase, Quality } from '../sim/store'
+import { clamp, smoothstep } from '../lib/noise'
+import { AssetLibrary } from './textures'
+import { Terrain } from './terrain'
+import { SkyRig } from './sky'
+import { CloudDeck } from './clouds'
+import { Water } from './water'
+import { Plume } from './plume'
+import { BlastCloud } from './blastCloud'
+import { TerrainFragments } from './terrainFragments'
+import { Forest } from './forest'
+import { Landscape } from './landscape'
+import { RiftFractures } from './riftFractures'
+import { LavaSystem } from './lava'
+import { AshFall, Pyroclastic, Fountains, LavaJet, Debris, Lightning, Shockwave } from './effects'
+import { PostFX } from './post'
+import { AdaptiveResolution } from './adaptiveResolution'
+import { openingBlast, resetVolcanoAudio, updateVolcanoAudio } from '../lib/audio'
+import type { VolcanoSoundState } from '../lib/volcanoSound'
+import { FORMATION_SECONDS } from '../sim/timing'
+import { MagmaInterior } from './magmaInterior'
+import { chamberInstruments } from '../sim/chamberInstruments'
+import { FormationSystem } from './formation'
+import { FORMATION_EVENTS, formationActivity, formationReservoir } from '../sim/formation'
+
+export interface SceneCallbacks {
+  onPhase: (phase: Phase) => void
+  onProgress: (progress: number) => void
+  onTelemetry: (t: { pressure: number; temperature: number; plume: number; tremor: number; tilt: number; fps: number }) => void
+  onEruptionEnd: () => void
+  onResolutionScale: (scale: number) => void
+}
+
+const DEG = Math.PI / 180
+
+export class VolcanoScene {
+  renderer: THREE.WebGLRenderer
+  scene = new THREE.Scene()
+  camera: THREE.PerspectiveCamera
+  controls: OrbitControls
+  post!: PostFX
+  assets!: AssetLibrary
+  terrain!: Terrain
+  landscape!: Landscape
+  riftFractures!: RiftFractures
+  skyRig!: SkyRig
+  clouds!: CloudDeck
+  water!: Water
+  plume!: Plume
+  blastCloud!: BlastCloud
+  fragments!: TerrainFragments
+  interior!: MagmaInterior
+  forest!: Forest
+  formation!: FormationSystem
+  lava!: LavaSystem
+  ash!: AshFall
+  pyro!: Pyroclastic
+  fountains!: Fountains
+  jet!: LavaJet
+  debris!: Debris
+  lightning!: Lightning
+  shockwave!: Shockwave
+
+  private clock = new THREE.Timer()
+  private time = 0
+  private phase: Phase = 'idle'
+  private type: VolcanoType
+  private env: EnvironmentDef
+  private params: Params
+  private derived: Derived
+  private hour: number
+  private quality: Quality = 'cinematic'
+  private adaptiveResolution = new AdaptiveResolution()
+  private adaptiveEnabled = true
+  private qualityPixelRatio = 1
+  private formed = false
+  private formT = 0
+  private erupT = 0
+  private erupDur = 36
+  private blastFired = false
+  private preparingBlast = false
+  private scarStart = 0
+  private scarTarget = 0
+  private scarFinished = true
+  private intensity = 0
+  private ashLevel = 0
+  private lavaHeat = 0
+  private dimCurrent = 0
+  private fps = 60
+  private telemetryTimer = 0
+  private pointScale = 1200
+  private tween: {
+    p0: THREE.Vector3
+    p1: THREE.Vector3
+    t0: THREE.Vector3
+    t1: THREE.Vector3
+    t: number
+    dur: number
+  } | null = null
+  private resizeObserver: ResizeObserver
+  private windDir = new THREE.Vector2(0.92, 0.37).normalize()
+  private ventY = 0
+  private baseY = 0
+  private ventUV = new THREE.Vector2(0.5, 0.45)
+  private disposed = false
+  private started = false
+  private roam = false
+  private autoOrbit = true
+  private keys = new Set<string>()
+  private waveT = -1
+  private waveStrength = 0
+  private shadowTerrainVersion = -1
+  private shadowForestVersion = -1
+  private shadowExtent = -1
+  private readonly shadowSunPosition = new THREE.Vector3(Infinity, Infinity, Infinity)
+  private readonly shadowSunTarget = new THREE.Vector3(Infinity, Infinity, Infinity)
+  private surfaceTimer = 0
+  private snowLine = 0
+
+  constructor(
+    private canvas: HTMLCanvasElement,
+    private callbacks: SceneCallbacks,
+    initialType: VolcanoType,
+    initialEnv: EnvironmentDef,
+    initialParams: Params,
+    initialHour: number,
+  ) {
+    this.type = initialType
+    this.snowLine = initialParams.snowLine
+    this.env = initialEnv
+    this.params = initialParams
+    this.hour = initialHour
+    this.derived = computeDerived(initialType, initialParams, initialEnv)
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false,
+      powerPreference: 'high-performance',
+      stencil: false,
+      preserveDrawingBuffer: import.meta.env.DEV,
+    })
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    this.renderer.setSize(canvas.clientWidth || 1600, canvas.clientHeight || 900)
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping
+    this.renderer.toneMappingExposure = 0.6
+    this.renderer.shadowMap.enabled = true
+    this.renderer.shadowMap.type = THREE.PCFShadowMap
+    this.renderer.shadowMap.autoUpdate = false
+    this.renderer.shadowMap.needsUpdate = true
+
+    this.camera = new THREE.PerspectiveCamera(
+      45,
+      (canvas.clientWidth || 1600) / (canvas.clientHeight || 900),
+      15,
+      120000,
+    )
+    this.camera.position.set(16000, 6000, 16000)
+
+    this.controls = new OrbitControls(this.camera, canvas)
+    this.controls.enableDamping = true
+    this.controls.dampingFactor = 0.055
+    this.controls.rotateSpeed = 0.55
+    this.controls.zoomSpeed = 0.72
+    this.controls.panSpeed = 0.6
+    this.controls.minDistance = 500
+    this.controls.maxDistance = 42000
+    this.controls.maxPolarAngle = 1.525
+    this.controls.minPolarAngle = 0.12
+    this.controls.autoRotateSpeed = 0.32
+    this.controls.target.set(0, 900, 0)
+
+    canvas.addEventListener('pointerdown', this.cancelTween)
+
+    this.resizeObserver = new ResizeObserver(() => this.resize())
+    this.resizeObserver.observe(canvas.parentElement || canvas)
+  }
+
+  async init() {
+    this.assets = new AssetLibrary(this.renderer)
+    await Promise.all([this.assets.init(), loadDems(), loadLandCover(), loadCraterSurvey()])
+
+    this.scene.fog = new THREE.FogExp2(this.env.fogColor, this.env.fogDensity)
+    this.skyRig = new SkyRig(this.renderer, this.scene, this.assets, this.env)
+    this.clouds = new CloudDeck(this.assets)
+    this.applyCloudCoverage(this.env)
+    this.scene.add(this.clouds.mesh)
+    this.terrain = new Terrain(this.assets)
+    this.scene.add(this.terrain.mesh)
+    this.formation = new FormationSystem(this.terrain)
+    this.scene.add(this.formation.group)
+    this.landscape = new Landscape(this.terrain, this.assets)
+    this.scene.add(this.landscape.group)
+    this.forest = new Forest(this.terrain, this.renderer)
+    try {
+      await this.forest.load()
+    } catch (error) {
+      console.warn('[forest] Tree models unavailable; showing land cover only', error)
+    }
+    this.scene.add(this.forest.group)
+    this.riftFractures = new RiftFractures(this.terrain)
+    this.scene.add(this.riftFractures.group)
+
+    this.water = new Water(this.assets, this.terrain)
+    this.scene.add(this.water.mesh)
+
+    this.plume = new Plume(this.assets)
+    this.scene.add(this.plume.points)
+    this.blastCloud = new BlastCloud(this.assets)
+    this.scene.add(this.blastCloud.points)
+    this.fragments = new TerrainFragments(this.scene)
+    this.interior = new MagmaInterior(this.scene)
+
+    this.lava = new LavaSystem(this.scene, this.assets)
+
+    this.ash = new AshFall(this.assets)
+    this.scene.add(this.ash.points)
+    this.pyro = new Pyroclastic(this.assets, this.terrain)
+    this.scene.add(this.pyro.points)
+    this.fountains = new Fountains(this.assets)
+    this.scene.add(this.fountains.points)
+    this.jet = new LavaJet(this.assets)
+    this.scene.add(this.jet.points)
+    this.scene.add(this.jet.molten)
+    this.debris = new Debris(this.scene)
+    this.lightning = new Lightning(this.scene)
+    this.shockwave = new Shockwave(this.scene)
+
+    this.post = new PostFX(this.renderer, this.scene, this.camera)
+
+    this.buildWorld(true)
+    this.resize()
+    this.applyQuality()
+
+    window.addEventListener('keydown', this.onKeyDown)
+    window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('blur', this.onBlur)
+    this.renderer.setAnimationLoop(this.tick)
+    this.clock.connect(document)
+    this.clock.reset()
+  }
+
+  start() {
+    if (this.started) return
+    this.started = true
+    this.frameCamera(true)
+    this.controls.autoRotate = true
+    this.skyRig.sun.target.position.set(0, this.baseY + 500, 0)
+  }
+
+  private cancelTween = () => {
+    this.tween = null
+  }
+
+  private buildWorld(intro = false) {
+    this.terrain.build(this.env, this.type, this.params)
+    this.landscape.build(this.env, this.type, this.params)
+    this.forest.configure(this.env, this.type, this.params)
+    this.water.setEnvironment(this.env)
+    this.skyRig.setEnvironment(this.env, this.scene)
+    this.skyRig.setHour(this.hour)
+    this.scene.fog = new THREE.FogExp2(this.env.fogColor, this.env.fogDensity)
+    this.ventY = this.terrain.analytic(0, 0)
+    this.baseY = this.terrain.analyticBase(0, 0)
+    this.lava.reset()
+    this.ash.update(0, 0, this.windDir, 0, this.ventY)
+    this.pyro.stop()
+    this.fountains.stop()
+    this.jet.stop()
+    this.debris.stop()
+    this.lightning.stop()
+    this.ashLevel = 0
+    this.lavaHeat = 0
+    this.terrain.setAsh(0)
+    this.terrain.setHeat(0)
+    this.terrain.setProgress(0)
+    this.formed = false
+    this.phase = 'idle'
+    this.frameCamera(intro)
+  }
+
+  /** Pull back just enough to hold the whole ash column in shot. */
+  /**
+   * Places the camera on a target-centred orbit, lifting it until the line of
+   * sight clears any background ridge. Without this, small edifices in rough
+   * terrain get framed from inside a mountain.
+   */
+  private placeCamera(target: THREE.Vector3, dist: number, elevDeg: number, azRad: number) {
+    let elev = elevDeg * DEG
+    let best = new THREE.Vector3()
+    const summit = new THREE.Vector3(0, this.baseY + this.type.profile.height * 0.96, 0)
+    for (let i = 0; i < 8; i++) {
+      const pos = new THREE.Vector3(
+        Math.cos(elev) * Math.cos(azRad) * dist,
+        Math.sin(elev) * dist,
+        Math.cos(elev) * Math.sin(azRad) * dist,
+      ).add(target)
+      const ground = this.terrain.analytic(pos.x, pos.z)
+      const clearance = Math.max(160, dist * 0.045)
+      if (pos.y < ground + clearance) pos.y = ground + clearance
+      best.copy(pos)
+      // What has to be visible is the summit, not the target point. A low
+      // camera is allowed to lose the toe of the cone behind a foreground
+      // ridge; climbing until the whole flank is in view turns every shot
+      // into a satellite map.
+      if (this.sightClear(pos, summit)) return pos
+      elev += 1.6 * DEG
+    }
+    return best
+  }
+
+  /**
+   * True when nothing near the edifice crosses the eyeline. Distant ranges
+   * are allowed to sit behind the cone: forcing the camera over every ridge
+   * in the scene would turn every framing into a satellite view.
+   */
+  private sightClear(pos: THREE.Vector3, target: THREE.Vector3) {
+    const rv = this.type.profile.radius
+    const near = Math.max(rv * 2.3, 3000)
+    for (let i = 2; i <= 14; i++) {
+      const t = i / 15
+      const x = pos.x + (target.x - pos.x) * t
+      const z = pos.z + (target.z - pos.z) * t
+      const y = pos.y + (target.y - pos.y) * t
+      const r = Math.hypot(x, z)
+      if (r < rv * 1.02 || r > near) continue
+      if (this.terrain.analytic(x, z) > y + 24) return false
+    }
+    return true
+  }
+
+  private frameEruption() {
+    const col = Math.min(this.derived.columnKm, 13) * 1000
+    // Allow plume-oriented shots to look upward; the breached stratovolcano
+    // instead keeps an elevated view into the crater.
+    if (!this.roam) this.controls.maxPolarAngle = 1.9
+    // A roaming operator has the camera; do not yank it away from them.
+    if (this.roam) return
+    // Prefer the open face of St. Helens. Other types keep the across-wind
+    // bearing so the umbrella is seen face-on.
+    const windAz = Math.atan2(this.windDir.y, this.windDir.x)
+    const strato = this.type.id === 'strato'
+    const caldera = this.type.id === 'caldera'
+    const baseAz = strato || caldera ? this.type.camera.azimuth * DEG : windAz - Math.PI * 0.34
+    // Stay close enough that the edifice is the subject, not a postage stamp.
+    // Distance is anchored to the mountain, not the column: a 40 km Plinian
+    // plume must run out of the top of the frame, not push the camera into
+    // orbit. The column still contributes, but at a fraction of its height.
+    const dist = clamp(
+      Math.max(
+        this.type.camera.distance * (caldera ? 0.92 : strato ? 0.9 : 1),
+        col * (strato ? 0.40 : 0.55) + 600,
+        (caldera ? this.type.profile.crater * 2.5 : this.type.profile.radius * 1.2) + 400,
+      ),
+      2400,
+      11500,
+    )
+
+    // A low stand-off puts the edifice in the strip just above the console
+    // deck. In mountain sites that spot can be inside a ridge, so probe a few
+    // azimuths either side of the chosen bearing and take the one with the
+    // most sky under the camera, with a penalty that keeps the shot roughly
+    // across the wind.
+    let az = baseAz
+    // See the vent and spillway from above the breached side, rather than
+    // sacrificing the entire mountain to a low-angle plume-only shot.
+    const summitClearance = caldera ? dist * 0.65
+      : strato ? Math.max(1100, dist * 0.36) : Math.min(col * 0.08, 1600)
+    let camY = this.ventY + summitClearance
+    let bestScore = Infinity
+    for (const off of [0, 0.12, -0.12, 0.24, -0.24, 0.36, -0.36, 0.5, -0.5]) {
+      const a = baseAz + off
+      const g = this.terrain.analytic(Math.cos(a) * dist, Math.sin(a) * dist)
+      const score = g + Math.abs(off) * 220
+      if (score < bestScore) {
+        bestScore = score
+        az = a
+        camY = Math.max(this.ventY + summitClearance, g + 700)
+      }
+    }
+
+    // Put the vent just above the console deck and let the column rise
+    // through the open centre of the window. Derived from the projection so
+    // it holds at any aspect ratio.
+    const halfFov = Math.tan((this.camera.fov * DEG) / 2)
+    // Leave the crater and near flank visible above the console, including
+    // after the summit drops in an explosive opening.
+    const ventNdc = this.type.id === 'maar' ? -0.12
+      : this.type.id === 'caldera' ? -0.04
+        : this.type.id === 'fissure' || this.type.id === 'cinder' ? 0.08
+          : this.type.id === 'dome' ? 0.12 : 0.24
+    const ventAngle = Math.atan2(this.ventY - camY, dist)
+    const pitch = ventAngle - Math.atan(ventNdc * halfFov)
+    const targetY = camY + dist * Math.tan(pitch)
+    const target = new THREE.Vector3(0, targetY, 0)
+    const pos = new THREE.Vector3(Math.cos(az) * dist, camY, Math.sin(az) * dist)
+    if (import.meta.env.DEV && location.search.includes('dbg')) {
+      console.log(
+        'FRAME ' +
+          JSON.stringify({
+            type: this.type.id,
+            col,
+            dist,
+            ventY: this.ventY,
+            pos: pos.toArray(),
+            target: target.toArray(),
+            fov: this.camera.fov,
+            scale: this.pointScale,
+          }),
+      )
+    }
+    this.tween = {
+      p0: this.camera.position.clone(),
+      p1: pos,
+      t0: this.controls.target.clone(),
+      t1: target,
+      t: 0,
+      dur: 2.2,
+    }
+  }
+
+  private frameCamera(intro = false) {
+    if (this.roam && !intro) return
+    const t = this.type
+    if (!this.roam) this.controls.maxPolarAngle = 1.525
+    const targetY = this.baseY + t.profile.height * 0.46
+    const target = new THREE.Vector3(0, targetY, 0)
+    // The console covers roughly the outer 40% of the canvas, so the subject
+    // has to be framed inside the open centre of the window, not the full
+    // render aspect. Real sites get a higher, wider establishing shot: the
+    // surrounding ranges are the point, and a valley floor seen from 10°
+    // is just a wall of foreground.
+    const real = demSpan(this.env.id) > 0
+    const d = this.env.id === 'rift'
+      ? Math.max(12000, t.camera.distance * 1.5)
+      : t.id === 'strato' ? t.camera.distance * 1.28
+      : t.camera.distance * (real ? 1.5 : 1.32)
+    // View the real Hawaiian coast toward the sea, and look along the
+    // north-south axis of the Kenya Rift rather than across a near ridge.
+    const az = (this.env.id === 'coast' ? 225 : this.env.id === 'rift' ? 90 : t.camera.azimuth) * DEG
+    const pos = this.placeCamera(target, d, t.camera.elevation + (real ? 7 : 0), az)
+
+    const fromPos = intro
+      ? new THREE.Vector3(pos.x * 1.55, pos.y + 3200, pos.z * 1.55)
+      : this.camera.position.clone()
+    const fromTarget = intro ? new THREE.Vector3(0, targetY * 0.4, 0) : this.controls.target.clone()
+
+    this.tween = {
+      p0: fromPos,
+      p1: pos,
+      t0: fromTarget,
+      t1: target,
+      t: 0,
+      dur: intro ? 6.5 : 2.1,
+    }
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      this.tween = null
+      this.camera.position.copy(pos)
+      this.controls.target.copy(target)
+    }
+  }
+
+  setScene(kind: VolcanoKind, env: EnvironmentDef, params: Params) {
+    this.env = env
+    this.scene.fog = new THREE.FogExp2(env.fogColor, env.fogDensity)
+    this.water.setEnvironment(env, false)
+    this.skyRig.setEnvironment(env, this.scene)
+    this.applyCloudCoverage(env)
+    this.setVolcano(kind, params)
+    this.reset(true)
+  }
+
+  setVolcano(kind: VolcanoKind, params: Params) {
+    this.type = TYPE_BY_ID[kind]
+    this.params = params
+    this.snowLine = params.snowLine
+    window.clearTimeout(this.surfaceTimer)
+    this.derived = computeDerived(this.type, this.params, this.env)
+    this.formed = false
+    this.phase = 'idle'
+    this.terrain.build(this.env, this.type, this.params)
+    this.landscape.build(this.env, this.type, this.params)
+    this.forest.configure(this.env, this.type, this.params)
+    if (this.env.water) this.water.buildMask(this.env)
+    this.ventY = this.terrain.analytic(0, 0)
+    this.baseY = this.terrain.analyticBase(0, 0)
+    this.lava.reset()
+    this.resetFX()
+    this.frameCamera(false)
+  }
+
+  setEnvironment(env: EnvironmentDef) {
+    this.env = env
+    this.scene.fog = new THREE.FogExp2(env.fogColor, env.fogDensity)
+    this.terrain.build(env, this.type, this.params)
+    this.landscape.build(env, this.type, this.params)
+    this.forest.configure(env, this.type, this.params)
+    this.water.setEnvironment(env)
+    this.skyRig.setEnvironment(env, this.scene)
+    this.applyCloudCoverage(env)
+    this.ventY = this.terrain.analytic(0, 0)
+    this.baseY = this.terrain.analyticBase(0, 0)
+    this.lava.reset()
+    this.resetFX()
+    this.formed = false
+    this.phase = 'idle'
+    this.terrain.setProgress(0)
+    this.forest.setProgress(0)
+    this.frameCamera(false)
+  }
+
+  updateParams(params: Params) {
+    this.params = params
+    this.forest.setParams(params)
+    this.derived = computeDerived(this.type, this.params, this.env)
+    this.ventY = this.terrain.analytic(0, 0)
+    if (params.snowLine !== this.snowLine) {
+      this.snowLine = params.snowLine
+      window.clearTimeout(this.surfaceTimer)
+      this.surfaceTimer = window.setTimeout(() => {
+        if (!this.disposed) this.terrain.updateSurface(this.params)
+      }, 250)
+    }
+  }
+
+  private applyCloudCoverage(env: EnvironmentDef) {
+    // Coverage is a density threshold: higher means clearer sky.
+    const cov = env.hdri === 'overcast' ? 0.26 : env.hdri === 'sunset' ? 0.34 : 0.40
+    this.clouds.setCoverage(cov)
+  }
+
+  setHour(hour: number) {
+    this.hour = hour
+    this.skyRig.setHour(hour)
+  }
+
+  setAutoOrbit(on: boolean) {
+    this.autoOrbit = on
+    if (!this.roam) this.controls.autoRotate = on && this.phase !== 'erupting'
+  }
+
+  /**
+   * Free-roam camera: unlock the orbit limits and let WASD/QE fly the camera
+   * (wheel still zooms). The auto camera keeps its hands off while it is on.
+   */
+  setRoam(on: boolean) {
+    this.roam = on
+    if (on) {
+      this.tween = null
+      this.controls.autoRotate = false
+      this.controls.minDistance = 120
+      this.controls.maxDistance = 120000
+      this.controls.minPolarAngle = 0.001
+      this.controls.maxPolarAngle = Math.PI - 0.001
+    } else {
+      this.keys.clear()
+      this.controls.minDistance = 500
+      this.controls.maxDistance = 42000
+      this.controls.minPolarAngle = 0
+      this.controls.maxPolarAngle = this.phase === 'erupting' ? 1.9 : 1.525
+      this.controls.autoRotate = this.autoOrbit && this.phase !== 'erupting'
+    }
+  }
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    if (!this.roam || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement || (e.target instanceof HTMLElement && e.target.isContentEditable)) return
+    const k = e.key.toLowerCase()
+    if (k === 'w' || k === 'a' || k === 's' || k === 'd' || k === 'q' || k === 'e') {
+      this.keys.add(k)
+      e.preventDefault()
+    } else if (k === 'shift') this.keys.add('shift')
+  }
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    const k = e.key.toLowerCase()
+    this.keys.delete(k)
+    if (k === 'shift') this.keys.delete('shift')
+  }
+
+  private onBlur = () => this.keys.clear()
+
+  private moveRoam(dt: number) {
+    const k = this.keys
+    if (!k.size) return
+    const fwd = new THREE.Vector3()
+    this.camera.getWorldDirection(fwd)
+    fwd.y = 0
+    if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1)
+    fwd.normalize()
+    const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize()
+    const move = new THREE.Vector3()
+    if (k.has('w')) move.add(fwd)
+    if (k.has('s')) move.sub(fwd)
+    if (k.has('d')) move.add(right)
+    if (k.has('a')) move.sub(right)
+    if (k.has('e')) move.y += 1
+    if (k.has('q')) move.y -= 1
+    if (move.lengthSq() < 1e-6) return
+    const dist = this.camera.position.distanceTo(this.controls.target)
+    const speed = Math.max(60, dist) * (k.has('shift') ? 2.2 : 0.8) * dt
+    move.normalize().multiplyScalar(speed)
+    this.camera.position.add(move)
+    this.controls.target.add(move)
+    this.tween = null
+  }
+
+  setQuality(q: Quality) {
+    this.quality = q
+    this.applyQuality()
+  }
+
+  setAdaptiveResolution(enabled: boolean) {
+    this.adaptiveEnabled = enabled
+    this.adaptiveResolution.reset()
+    this.applyResolution()
+  }
+
+  private applyResolution() {
+    this.renderer.setPixelRatio(this.qualityPixelRatio * this.adaptiveResolution.scale)
+    this.post.setPixelRatio(this.renderer.getPixelRatio())
+    this.resize()
+    this.callbacks.onResolutionScale(this.adaptiveResolution.scale)
+  }
+
+  private applyQuality() {
+    const dpr = window.devicePixelRatio || 1
+    let ratio = 2
+    let shadow = 2048
+    if (this.quality === 'high') {
+      ratio = 1.5
+      shadow = 2048
+    } else if (this.quality === 'balanced') {
+      ratio = 1.15
+      shadow = 1024
+    }
+    this.qualityPixelRatio = Math.min(dpr, ratio)
+    this.post.setQuality(this.quality)
+    this.plume.setQuality(this.quality)
+    if (this.skyRig) {
+      this.skyRig.sun.shadow.mapSize.set(shadow, shadow)
+      if (this.skyRig.sun.shadow.map) {
+        this.skyRig.sun.shadow.map.dispose()
+        this.skyRig.sun.shadow.map = null
+      }
+      this.renderer.shadowMap.needsUpdate = true
+    }
+    this.applyResolution()
+  }
+
+  form() {
+    if (this.phase === 'forming') return
+    this.phase = 'forming'
+    this.formed = false
+    this.formT = 0
+    this.erupT = 0
+    this.intensity = 0
+    this.callbacks.onPhase('forming')
+    this.callbacks.onProgress(0)
+    this.resetFX()
+    this.terrain.resetDeposits()
+    this.terrain.setBlastDamage(0)
+    this.terrain.resetSnow()
+    this.terrain.setProgress(0)
+    if (this.env.water) this.water.buildMask(this.env)
+    this.terrain.setAsh(0)
+    this.terrain.setHeat(0)
+    this.lava.reset()
+    this.frameCamera(false)
+    if (!this.roam) this.controls.autoRotate = this.autoOrbit
+    this.formation.start(this.type, this.env)
+  }
+
+  erupt() {
+    if (!this.formed) return
+    this.formation.clear()
+    this.interior.hide()
+    this.phase = 'erupting'
+    // Hold the fireworks until the camera has swung in: the opening blast is
+    // the most violent moment of the eruption and must not play off-screen.
+    this.erupT = -2.4
+    this.blastFired = false
+    this.scarStart = this.terrain.blastDamageValue
+    this.scarTarget = this.scarStart
+    this.scarFinished = true
+    this.intensity = 0
+    this.derived = computeDerived(this.type, this.params, this.env)
+    this.erupDur = 28 + this.derived.vei * 2.4
+    const damage = this.openingDamage()
+    this.preparingBlast = damage > this.scarStart + 0.01
+    if (this.preparingBlast) this.fragments.prepare(this.terrain, damage)
+    if (!this.roam) this.controls.autoRotate = false
+
+    this.ventY = this.terrain.analytic(0, 0)
+    this.jet.stop()
+    this.debris.stop()
+    this.fountains.stop()
+    this.pyro.stop()
+
+    this.frameEruption()
+    this.callbacks.onPhase('erupting')
+    this.callbacks.onProgress(0)
+
+    // A submarine or coastal blast sends a wave train out across the water.
+    if (this.env.water) {
+      this.waveT = -1
+      this.waveStrength = 0.5 + this.derived.intensity * 0.9
+    } else {
+      this.waveT = -1
+      this.water.setWave(0, 0, -1, 0)
+    }
+  }
+
+  /**
+   * Trigger the opening salvo. Called once the camera is in place, so the
+   * shockwave, lateral surge and bomb fall all happen on screen.
+   */
+  private openingDamage() {
+    const fractures = ['strato', 'dome', 'cinder', 'caldera'].includes(this.type.id) &&
+      ['Plinian', 'Ultra-Plinian', 'Vulcanian', 'Peléan', 'Strombolian'].includes(this.derived.style)
+    return fractures ? clamp(0.2 + this.derived.intensity * 0.38, 0, 1) : this.scarStart
+  }
+
+  private openBlast() {
+    openingBlast({ ...this.soundState(), intensity: this.derived.intensity })
+    if (this.env.water) this.waveT = 0
+    const style = this.derived.style
+    const damage = this.openingDamage()
+    if (damage > this.scarStart + 0.01) {
+      this.fragments.start(this.terrain, damage)
+      this.scarTarget = damage
+      this.scarFinished = false
+    }
+    if (this.scarFinished) this.buildLava()
+    const explosive =
+      style === 'Plinian' ||
+      style === 'Ultra-Plinian' ||
+      style === 'Vulcanian' ||
+      style === 'Peléan' ||
+      style === 'Strombolian'
+
+    const vents = this.eruptionVents()
+
+    // Every style gets a molten fountain in the vent; the size and violence
+    // are what differ. Hawaiian basalt roars hundreds of metres into the air,
+    // a Plinian jet is a smaller incandescent core under a huge ash column.
+    let rate = 320
+    let power = 90
+    let spread = 0.45
+    if (style === 'Hawaiian') {
+      rate = 1550
+      power = 235
+      spread = 0.58
+    } else if (style === 'Strombolian') {
+      rate = 720
+      power = 175
+      spread = 0.72
+    } else if (style === 'Vulcanian') {
+      rate = 430
+      power = 135
+      spread = 0.5
+    } else if (style === 'Plinian' || style === 'Ultra-Plinian') {
+      rate = 300
+      power = 100
+      spread = 0.34
+    } else if (style === 'Peléan') {
+      rate = 260
+      power = 82
+      spread = 0.3
+    } else if (style === 'Surtseyan' || style === 'Phreatic') {
+      rate = 230
+      power = 74
+      spread = 0.5
+    }
+    if (this.type.id === 'fissure') rate *= 1.7
+    if (this.type.id === 'cinder') {
+      rate *= 0.22
+      power *= 0.72
+    }
+    // Within each eruption style, discharge and chamber pressure still matter.
+    rate *= clamp(0.55 + Math.sqrt(this.derived.lavaRate) * 0.13, 0.55, 1.8)
+    power *= clamp(0.7 + this.params.pressure / 350, 0.75, 1.4)
+    // Keep an incandescent core visible beneath the ash without turning the
+    // fountain into a second column or changing its ballistic character.
+    if (style !== 'Phreatic' && style !== 'Surtseyan') {
+      rate *= 1.20
+      power *= 1.22
+    }
+    // A ring-fissure caldera opens along its whole circumference, so the
+    // fountains are spread across the ring and each one is fed hard.
+    if (this.type.id === 'caldera') {
+      rate *= 1.9
+      power *= 1.45
+      spread = Math.max(spread, 0.52)
+    }
+    this.jet.start(vents, this.derived.intensity, rate, power, spread)
+    if ((style === 'Hawaiian' || style === 'Strombolian') && this.type.id !== 'cinder') {
+      this.fountains.start(vents[0], this.derived.intensity)
+    }
+
+    if (explosive) {
+      if (style !== 'Strombolian') this.blastCloud.start(this.ventY, this.derived.intensity)
+      this.shockwave.trigger(new THREE.Vector3(0, this.ventY + 40, 0))
+      const count =
+        style === 'Ultra-Plinian'
+          ? 190
+          : style === 'Plinian'
+            ? 150
+            : style === 'Vulcanian'
+              ? 80
+              : style === 'Peléan'
+                ? 60
+                : 40
+      this.debris.start(this.ventY, this.derived.intensity, count, this.terrain)
+    }
+    if (
+      style === 'Plinian' ||
+      style === 'Ultra-Plinian' ||
+      style === 'Vulcanian' ||
+      style === 'Peléan' ||
+      style === 'Surtseyan'
+    ) {
+      this.pyro.start(this.ventY, this.derived.intensity)
+    }
+    if (
+      (style === 'Plinian' || style === 'Ultra-Plinian') &&
+      this.params.humidity > 45
+    ) {
+      this.lightning.start(this.ventY, this.derived.columnKm * 1000)
+    }
+  }
+
+  private buildLava() {
+    this.lava.beginBuild(this.terrain, this.type, this.env, this.params, this.derived,
+      Math.atan2(this.camera.position.z, this.camera.position.x))
+    this.jet.setVents(this.eruptionVents())
+  }
+
+  /** Vents for this edifice: one summit crater, a fissure line, or a ring. */
+  private eruptionVents(forming = false) {
+    const vents: THREE.Vector3[] = []
+    const t = this.type
+    const height = (x: number, z: number) =>
+      forming ? this.terrain.analyticProgress(x, z) : this.terrain.analytic(x, z)
+    if (t.id === 'fissure') {
+      // Closely spaced vents make the nearby fissure read as a curtain of
+      // fire; additional distant vents carry the swarm across the map.
+      for (let i = -4; i <= 4; i++) {
+        const z = i * 500
+        const x = fissureTrace(z)
+        if (landCoverAt(this.env.id, x, z) === 80) continue
+        vents.push(new THREE.Vector3(x, height(x, z) + 18, z))
+      }
+      for (let i = -8; i <= 8; i++) {
+        if (i === 0) continue
+        const z = (i / 8) * WORLD_RADIUS * 0.9
+        const x = fissureTrace(z)
+        if (landCoverAt(this.env.id, x, z) === 80) continue
+        vents.push(new THREE.Vector3(x, height(x, z) + 18, z))
+      }
+    } else if (t.id === 'caldera') {
+      const R = Math.max(t.profile.crater * 1.15, 600)
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 7) * Math.PI * 2
+        const x = Math.cos(a) * R
+        const z = Math.sin(a) * R
+        vents.push(new THREE.Vector3(x, height(x, z) + 18, z))
+      }
+    } else {
+      const surface = forming ? height(0, 0) : Math.max(height(0, 0), this.lava.surfaceHeight)
+      vents.push(new THREE.Vector3(0, surface, 0))
+      const spread = Math.min(180, Math.max(20, t.profile.crater * 0.25))
+      for (let i = 0; i < 3; i++) {
+        const angle = i * Math.PI * 2 / 3
+        const x = Math.cos(angle) * spread
+        const z = Math.sin(angle) * spread
+        vents.push(new THREE.Vector3(x, Math.max(height(x, z), surface), z))
+      }
+    }
+    return vents
+  }
+
+  reset(freshScene = false) {
+    this.resetFX()
+    this.phase = 'idle'
+    this.formed = false
+    if (!this.roam) {
+      this.controls.maxPolarAngle = 1.525
+      this.controls.autoRotate = this.autoOrbit
+    }
+    this.terrain.resetDeposits()
+    this.terrain.setBlastDamage(0)
+    this.terrain.resetSnow()
+    this.terrain.setProgress(0)
+    this.forest.setProgress(0)
+    if (!freshScene && this.type.id === 'fissure') this.landscape.build(this.env, this.type, this.params)
+    if (!freshScene && this.env.water) {
+      this.water.buildMask(this.env)
+      this.landscape.rebuildCoast(this.env)
+    }
+    this.terrain.setAsh(0)
+    this.terrain.setHeat(0)
+    this.lava.reset()
+    this.callbacks.onPhase('idle')
+    this.callbacks.onProgress(0)
+  }
+
+  private resetFX() {
+    this.formation.clear()
+    this.interior.hide()
+    this.preparingBlast = false
+    resetVolcanoAudio()
+    this.riftFractures.clear()
+    if (!this.roam) this.controls.autoRotate = this.autoOrbit
+    this.blastCloud.stop()
+    this.fragments.stop()
+    this.scarFinished = true
+    this.ash.update(0, 0, this.windDir, 0, this.ventY)
+    this.pyro.stop()
+    this.fountains.stop()
+    this.jet.stop()
+    this.debris.stop()
+    this.lightning.stop()
+    this.plume.setIntensity(0)
+    this.ashLevel = 0
+    this.lavaHeat = 0
+    this.intensity = 0
+    this.dimCurrent = 0
+    this.waveT = -1
+    this.water?.setWave(0, 0, -1, 0)
+    this.skyRig?.setEruptionDim(0)
+    this.terrain.setAsh(0)
+    this.terrain.setHeat(0)
+  }
+
+  private tick = () => {
+    if (this.disposed) return
+    this.clock.update()
+    const elapsed = this.clock.getDelta()
+    const dt = Math.min(elapsed, 0.05)
+    if (this.adaptiveEnabled && !document.hidden && this.adaptiveResolution.sample(elapsed) !== null) {
+      this.applyResolution()
+    }
+    this.time += dt
+    this.fps += (1 / Math.max(elapsed, 1e-4) - this.fps) * 0.05
+
+    if (this.tween) {
+      this.tween.t += dt
+      const k = clamp(this.tween.t / this.tween.dur, 0, 1)
+      const e = 1 - Math.pow(1 - k, 3)
+      this.camera.position.lerpVectors(this.tween.p0, this.tween.p1, e)
+      this.controls.target.lerpVectors(this.tween.t0, this.tween.t1, e)
+      if (k >= 1) this.tween = null
+    }
+
+    if (this.roam) this.moveRoam(dt)
+    if (this.controls.autoRotate && !this.roam) {
+      // OrbitControls advances autoRotate a fixed amount per update. Scale it by
+      // frame duration so the formation orbit is not slowed to a crawl on a
+      // heavy scene, and give the growth sequence a more readable sweep.
+      const speed = this.phase === 'forming' ? 0.82 : 0.32
+      this.controls.autoRotateSpeed = speed * Math.min(2.6, Math.max(0.6, dt * 60))
+    } else {
+      this.controls.autoRotateSpeed = 0.32
+    }
+    this.controls.update()
+
+    if (this.phase === 'forming') this.updateForming(dt)
+    else if (this.phase === 'erupting') this.updateEruption(dt)
+    else if (this.phase === 'aftermath') this.updateAftermath(dt)
+    else this.updateIdle(dt)
+
+    if (this.formed) this.terrain.settleSnow(dt)
+    this.updateFX(dt)
+    updateVolcanoAudio(this.soundState())
+    this.updateSun()
+    this.updateShadowMap()
+    this.post.setTime(this.time)
+    this.render(dt)
+    this.updateTelemetry(dt)
+  }
+
+  private updateForming(dt: number) {
+    const previous = this.formT / FORMATION_SECONDS
+    this.formT += dt
+    const p = clamp(this.formT / FORMATION_SECONDS, 0, 1)
+    this.terrain.setProgress(p)
+    this.forest.setProgress(p)
+    this.ventY = this.terrain.analyticProgress(0, 0)
+    this.interior.update(this.type, this.baseY, this.ventY, p, this.time, formationReservoir(this.type.id, p))
+    this.formation.update(p, dt, this.time, this.pointScale)
+    for (const event of FORMATION_EVENTS[this.type.id]) {
+      if (previous < event.start && p >= event.start &&
+        (event.process === 'steam-blast' || this.type.id === 'caldera' && event.process === 'tephra')) {
+        openingBlast({ ...this.soundState(), intensity: .55 }, .45)
+        this.shockwave.trigger(new THREE.Vector3(0, this.ventY, 0))
+      }
+    }
+    this.callbacks.onProgress(p)
+    if (p >= 1) {
+      this.formed = true
+      this.formation.finish()
+      this.jet.stop()
+      this.phase = 'armed'
+      if (this.type.id === 'fissure') {
+        this.landscape.build(this.env, this.type, this.params)
+        this.riftFractures.build(this.env)
+      }
+      if (this.env.water) {
+        this.water.buildMask(this.env)
+        this.landscape.rebuildCoast(this.env)
+      }
+      this.callbacks.onPhase('armed')
+      window.setTimeout(() => this.terrain.ensureGrid(), 80)
+    }
+  }
+
+  private soundState(): VolcanoSoundState {
+    const activity = this.lava.audioActivity
+    const p = this.camera.position
+    const dx = -p.x, dy = this.ventY - p.y, dz = -p.z
+    const distance = Math.max(1, Math.hypot(dx, dy, dz))
+    const m = this.camera.matrixWorld.elements
+    return {
+      kind: this.type.id, style: this.derived.style, phase: this.phase, time: this.time,
+      progress: this.phase === 'erupting' ? this.erupT / this.erupDur
+        : this.phase === 'forming' ? this.formT / FORMATION_SECONDS : this.phase === 'idle' ? 0 : 1,
+      intensity: this.intensity * this.derived.intensity,
+      pressure: this.params.pressure, lavaRate: this.derived.lavaRate,
+      steam: this.derived.steam, ash: this.derived.ashFactor,
+      lava: this.phase === 'forming' && this.jet.active ? this.terrain.progressValue * 0.3 : activity.lava,
+      lahar: activity.lahar, waterContact: activity.steam, distance,
+      pan: (dx * m[0] + dy * m[1] + dz * m[2]) / distance,
+    }
+  }
+
+  private updateIdle(dt: number) {
+    if (this.formed) {
+      this.formation.update(1, dt, this.time, this.pointScale)
+      this.plume.setIntensity(0.11)
+      this.ashLevel = 0
+    } else {
+      this.plume.setIntensity(0)
+    }
+  }
+
+  private updateEruption(dt: number) {
+    if (this.lava.prepareStep(6)) this.jet.setVents(this.eruptionVents())
+    if (!this.blastFired && this.preparingBlast) this.fragments.prepareStep(3)
+    this.erupT += dt
+    // On slower machines keep rendering the approach rather than forcing an
+    // unfinished preparation through synchronously on the explosion frame.
+    if (!this.blastFired && this.preparingBlast && !this.fragments.ready) {
+      this.erupT = Math.min(this.erupT, -0.001)
+    }
+    if (this.erupT >= 0 && !this.blastFired) {
+      this.blastFired = true
+      this.preparingBlast = false
+      this.openBlast()
+    }
+    if (!this.scarFinished) {
+      const progress = smoothstep(0, 1.4, Math.max(0, this.erupT))
+      const done = progress >= 1
+      this.terrain.setBlastDamage(this.scarStart + (this.scarTarget - this.scarStart) * progress, done)
+      this.ventY = this.terrain.analytic(0, 0)
+      this.jet.setVents(this.eruptionVents())
+      if (done) {
+        this.scarFinished = true
+        this.buildLava()
+      }
+    }
+    const t = clamp(this.erupT / this.erupDur, 0, 1)
+    const env = smoothstep(0, 0.1, t) * (1 - smoothstep(0.72, 1.0, t))
+    this.intensity = env
+    this.callbacks.onProgress(t)
+
+    const ash = this.derived.ashFactor
+    this.ashLevel = env * ash
+    this.lavaHeat = clamp(0.45 + env * 0.7, 0, 1.15)
+
+    this.terrain.setAsh(clamp(0.92 * ash * smoothstep(0.18, 0.55, t), 0, 0.95))
+    this.terrain.setHeat(0.35 * env)
+
+    this.lava.setReveal(clamp((t - 0.06) / 0.62, 0, 1))
+    this.lava.setHeat(this.lavaHeat * (1 - smoothstep(0.82, 1.0, t) * 0.25))
+
+    this.ash.update(
+      this.time,
+      env * ash * 1.25,
+      this.windDir,
+      this.params.wind,
+      this.ventY,
+    )
+    if (this.lightning.flashValue !== undefined) {
+      this.post.setFlash(this.lightning.flashValue)
+    }
+
+    if (t >= 1) {
+      this.phase = 'aftermath'
+      this.jet.stop()
+      this.fountains.stop()
+      this.pyro.stop()
+      this.lightning.stop()
+      if (!this.roam) this.controls.autoRotate = this.autoOrbit
+      if (!this.roam) this.frameCamera(false)
+      this.callbacks.onPhase('aftermath')
+      this.callbacks.onEruptionEnd()
+    }
+  }
+
+  private updateAftermath(dt: number) {
+    this.intensity += (0 - this.intensity) * Math.min(1, dt * 1.2)
+    this.lavaHeat = Math.max(0.04, this.lavaHeat - dt * 0.022)
+    this.lava.setHeat(this.lavaHeat)
+    this.ashLevel += (this.derived.ashFactor * 0.28 - this.ashLevel) * dt * 0.15
+    this.ash.update(
+      this.time,
+      this.ashLevel * 0.35,
+      this.windDir,
+      this.params.wind,
+      this.ventY,
+    )
+    this.terrain.setHeat(0.08)
+    this.plume.setIntensity(0.18)
+  }
+
+  private plumeSunView = new THREE.Vector3(0.4, 0.7, 0.6)
+  private plumeVentKey = ''
+
+  private updateFX(dt: number) {
+    const ventStage = this.type.id === 'fissure' && this.phase === 'forming'
+      ? Math.floor(this.terrain.progressValue * 4) : 0
+    const ventKey = `${this.type.id}:${this.env.id}:${this.formed}:${ventStage}`
+    if (ventKey !== this.plumeVentKey) {
+      this.plume.setVents(this.type.id === 'fissure' ? this.eruptionVents(!this.formed) : [], this.ventY + 30)
+      this.plumeVentKey = ventKey
+    }
+    this.plumeSunView.copy(this.skyRig.sunDir).transformDirection(this.camera.matrixWorldInverse)
+    const d = this.derived
+    let height = 500
+    let steam = d.steam
+    let plumeDark = d.plumeDark
+    let pIntensity = this.phase === 'forming' ? 0.1 : this.phase === 'idle' ? 0 : 0.11
+
+    if (this.phase === 'forming') {
+      const activity = formationActivity(this.type.id, this.terrain.progressValue)
+      const submerged = this.env.water && this.ventY < this.env.seaLevel - 20
+      height = 350 + activity.tephra * 4200 + activity.steam * 1200
+      pIntensity = submerged ? 0 : activity.tephra * .75 + activity.steam * .55 + activity.lava * .08
+      steam = this.type.id === 'maar' || this.type.id === 'submarine' ? 1 : .2
+      plumeDark = this.type.id === 'maar' ? .18 : activity.tephra > .05 ? .72 : .1
+    } else if (this.phase === 'erupting') {
+      const rise = smoothstep(0, 0.4, clamp(this.erupT / this.erupDur, 0, 1))
+      height = 400 + Math.min(d.columnKm * 1000, 13000) * rise
+      pIntensity = 0.35 + this.intensity * 0.85
+    } else if (this.phase === 'aftermath') {
+      height = 1400
+      pIntensity = 0.22
+    } else if (this.formed) {
+      height = 1700
+      steam = 0.85
+      plumeDark = 0.1
+      pIntensity = 0.14
+    }
+
+    this.plume.setIntensity(pIntensity)
+    const style = this.derived.style
+    const widthScale =
+      this.phase === 'erupting'
+        ? style === 'Ultra-Plinian'
+          ? 1.55
+          : style === 'Plinian'
+            ? 1.38
+            : style === 'Surtseyan'
+              ? 1.3
+              : style === 'Vulcanian'
+                ? 1.18
+                : style === 'Hawaiian'
+                  ? 0.72
+                  : 1
+        : 1
+    this.plume.update(
+      this.time,
+      height,
+      this.ventY + 30,
+      steam,
+      plumeDark,
+      this.params.wind,
+      this.windDir,
+      this.skyRig.sun.color,
+      this.pointScale,
+      this.plumeSunView,
+      widthScale,
+      this.camera,
+      this.phase === 'erupting' && !['fissure', 'caldera'].includes(this.type.id)
+        ? this.type.profile.crater * 0.82 : 0,
+    )
+
+    this.lava.update(this.time, this.pointScale)
+    this.landscape.update(this.time)
+    this.blastCloud.update(dt, this.pointScale)
+    this.fragments.update(dt)
+    this.forest.update(this.camera)
+    this.ash.update(
+      this.time,
+      this.ashLevel,
+      this.windDir,
+      this.params.wind,
+      this.ventY,
+    )
+    this.pyro.update(dt, this.terrain, this.derived.intensity)
+    this.fountains.update(dt, this.time)
+    this.jet.update(dt, this.time)
+    this.debris.update(dt)
+    this.lightning.update(dt)
+    this.shockwave.update(dt)
+    this.skyRig.update(dt, this.camera)
+    if (this.waveT >= 0) {
+      this.waveT += dt
+      // Start the wave at the approximate shoreline of an oceanic edifice;
+      // otherwise a ring born at the vent remains hidden under a wide island
+      // for most of the eruption.
+      const startRadius = this.env.id === 'ocean'
+        ? Math.max(1100, this.type.profile.radius * 0.7)
+        : 1100
+      const radius = startRadius + this.waveT * 210
+      const fade = (1 - smoothstep(34, 66, this.waveT)) * smoothstep(0, 1.6, this.waveT)
+      this.water.setWave(0, 0, radius, this.waveStrength * fade)
+      if (this.waveT > 64) {
+        this.waveT = -1
+        this.water.setWave(0, 0, -1, 0)
+      }
+    }
+    this.water.update(this.time, this.skyRig.sunDir, this.skyRig.sun.color, this.camera)
+    this.clouds.update(this.time, this.camera, this.skyRig.sunDir, this.skyRig.sun.color, this.dimCurrent)
+
+    const targetDim =
+      this.phase === 'erupting'
+        ? this.intensity * this.derived.ashFactor * 0.62
+        : this.phase === 'aftermath'
+          ? 0.12
+          : 0
+    this.dimCurrent += (targetDim - this.dimCurrent) * Math.min(1, dt * 1.4)
+    this.skyRig.setEruptionDim(this.dimCurrent)
+
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      const base = this.env.fogDensity
+      this.scene.fog.density = base * (1 + this.dimCurrent * 0.55)
+    }
+
+    const vent = new THREE.Vector3(0, this.ventY + 120, 0).project(this.camera)
+    this.ventUV.set(vent.x * 0.5 + 0.5, vent.y * 0.5 + 0.5)
+    this.post.setHeat(this.phase === 'erupting' ? this.intensity * 0.9 : this.phase === 'aftermath' ? 0.15 : 0, this.ventUV)
+  }
+
+  private render(dt: number) {
+    let shake = 0
+    if (this.phase === 'erupting') {
+      shake = this.intensity * this.derived.intensity * 0.0055 * this.camera.position.distanceTo(this.controls.target)
+    } else if (this.phase === 'forming') {
+      shake = 0.0006 * this.camera.position.distanceTo(this.controls.target)
+    }
+    if (shake > 0) {
+      const ox = (Math.random() - 0.5) * shake
+      const oy = (Math.random() - 0.5) * shake
+      const oz = (Math.random() - 0.5) * shake
+      this.camera.position.x += ox
+      this.camera.position.y += oy
+      this.camera.position.z += oz
+      this.post.render(dt)
+      this.camera.position.x -= ox
+      this.camera.position.y -= oy
+      this.camera.position.z -= oz
+    } else {
+      this.post.render(dt)
+    }
+  }
+
+  private updateSun() {
+    const ground = this.terrain.renderedHeight(this.camera.position.x, this.camera.position.z)
+    this.skyRig.setShadowFocus(this.camera, ground, this.env.platform + 400)
+  }
+
+  private updateShadowMap() {
+    const light = this.skyRig.sun
+    const terrainVersion = this.terrain.geometry.getAttribute('position').version
+    const forestVersion = this.forest.shadowVersion
+    const extent = (light.shadow.camera as THREE.OrthographicCamera).right
+    if (
+      terrainVersion !== this.shadowTerrainVersion ||
+      forestVersion !== this.shadowForestVersion ||
+      extent !== this.shadowExtent ||
+      this.shadowSunPosition.distanceToSquared(light.position) > 0.01 ||
+      this.shadowSunTarget.distanceToSquared(light.target.position) > 0.01
+    ) {
+      this.renderer.shadowMap.needsUpdate = true
+      this.shadowTerrainVersion = terrainVersion
+      this.shadowForestVersion = forestVersion
+      this.shadowExtent = extent
+      this.shadowSunPosition.copy(light.position)
+      this.shadowSunTarget.copy(light.target.position)
+    }
+  }
+
+  private updateTelemetry(dt: number) {
+    this.telemetryTimer += dt
+    if (this.telemetryTimer < 0.2) return
+    this.telemetryTimer = 0
+    const d = this.derived
+    const active = this.phase === 'erupting' ? this.intensity : 0
+    const progress = this.phase === 'forming' ? this.formT / FORMATION_SECONDS
+      : this.phase === 'erupting' ? this.erupT / this.erupDur : 1
+    this.callbacks.onTelemetry({
+      ...chamberInstruments(this.params, this.phase, progress, this.lavaHeat),
+      plume:
+        this.phase === 'erupting'
+          ? d.columnKm * (0.45 + 0.55 * smoothstep(0, 0.5, this.erupT / this.erupDur))
+          : this.formed
+            ? 0.18
+            : 0,
+      tremor: d.tremor * (0.18 + active * 0.95 + (this.formed ? 0.12 : 0)),
+      tilt: d.tilt * (0.5 + active * 0.6),
+      fps: Math.round(this.fps),
+    })
+  }
+
+  private resize() {
+    const parent = this.canvas.parentElement
+    const w = parent?.clientWidth || window.innerWidth
+    const h = parent?.clientHeight || window.innerHeight
+    if (w <= 0 || h <= 0) return
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
+    this.renderer.setSize(w, h)
+    this.post?.setSize(w, h)
+    const draw = new THREE.Vector2()
+    this.renderer.getDrawingBufferSize(draw)
+    this.pointScale = draw.y / (2 * Math.tan((this.camera.fov * DEG) / 2))
+  }
+
+  /** Camera / plume telemetry for headless QA. */
+  debugInfo() {
+    const v = new THREE.Vector3(0, this.ventY, 0).project(this.camera)
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    return {
+      phase: this.phase,
+      ventY: this.ventY,
+      baseY: this.baseY,
+      dem: demSpan(this.env.id),
+      col: this.derived.columnKm,
+      erupDur: this.erupDur,
+      erupT: this.erupT,
+      cam: this.camera.position.toArray().map((v) => Math.round(v)),
+      target: this.controls.target.toArray().map((v) => Math.round(v)),
+      screen: {
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
+        top: Math.round(rect.top),
+        vent: [
+          Math.round((v.x * 0.5 + 0.5) * rect.width),
+          Math.round((-v.y * 0.5 + 0.5) * rect.height),
+        ],
+      },
+      plume: this.plume.debug(),
+    }
+  }
+
+  /** Renders one frame and returns a downscaled JPEG — used by the dev QA hook. */
+  snapshot(width = 1280, height = 800, quality = 0.86) {
+    this.post.render(0)
+    const c = document.createElement('canvas')
+    c.width = width
+    c.height = height
+    const ctx = c.getContext('2d')!
+    ctx.drawImage(this.renderer.domElement, 0, 0, width, height)
+    return c.toDataURL('image/jpeg', quality)
+  }
+
+  dispose() {
+    resetVolcanoAudio()
+    this.disposed = true
+    this.renderer.setAnimationLoop(null)
+    this.resizeObserver.disconnect()
+    this.canvas.removeEventListener('pointerdown', this.cancelTween)
+    window.removeEventListener('keydown', this.onKeyDown)
+    window.removeEventListener('keyup', this.onKeyUp)
+    window.removeEventListener('blur', this.onBlur)
+    window.clearTimeout(this.surfaceTimer)
+    this.terrain.dispose()
+    this.landscape.dispose()
+    this.forest.dispose()
+    this.formation.dispose()
+    this.riftFractures.dispose()
+    this.water.dispose()
+    this.plume.dispose()
+    this.blastCloud.dispose()
+    this.fragments.dispose()
+    this.interior.dispose()
+    this.lava.dispose()
+    this.ash.dispose()
+    this.pyro.dispose()
+    this.fountains.dispose()
+    this.jet.dispose()
+    this.debris.dispose()
+    this.lightning.dispose()
+    this.shockwave.dispose()
+    this.skyRig.dispose()
+    this.clouds.dispose()
+    this.post.dispose()
+    this.assets.dispose()
+    this.renderer.dispose()
+  }
+}

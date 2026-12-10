@@ -1,0 +1,14 @@
+{
+  "id": "coast",
+  "width": 1536,
+  "height": 1536,
+  "span": 70000,
+  "offset": 1000,
+  "min": -4792.359412057265,
+  "max": 4167.967130223451,
+  "site": {
+    "lat": 19.28,
+    "lon": -155.32
+  },
+  "source": "SRTMGL1 (NASA/USGS, public domain)"
+}

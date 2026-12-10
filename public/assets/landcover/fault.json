@@ -1,0 +1,11 @@
+{
+  "width": 1024,
+  "height": 1024,
+  "span": 70000,
+  "source": "ESA WorldCover 2021 v200",
+  "site": {
+    "lat": 35.9,
+    "lon": -120.43
+  },
+  "license": "CC BY 4.0"
+}

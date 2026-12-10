@@ -1,0 +1,14 @@
+{
+  "id": "rift",
+  "width": 1536,
+  "height": 1536,
+  "span": 70000,
+  "offset": 1000,
+  "min": 1427.0487055933481,
+  "max": 3094.7161917705694,
+  "site": {
+    "lat": -0.9,
+    "lon": 36.3
+  },
+  "source": "SRTMGL1 (NASA/USGS, public domain)"
+}

@@ -1,0 +1,31 @@
+{
+  "name": "vulcan-field-station",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "VULCAN — a photoreal volcanology field simulator built with three.js and Vue.",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "typecheck": "vue-tsc --noEmit",
+    "assets": "node scripts/fetch-assets.mjs",
+    "dem": "node scripts/fetch-dem.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource/bebas-neue": "^5.2.6",
+    "@fontsource/crimson-pro": "^5.2.6",
+    "@fontsource/ibm-plex-mono": "^5.2.6",
+    "three": "0.187.0",
+    "vue": "3.5.45"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@vitejs/plugin-vue": "^5.2.4",
+    "typescript": "~5.6.3",
+    "vite": "^6.4.6",
+    "vitest": "^2.1.9",
+    "vue-tsc": "^2.1.10"
+  }
+}

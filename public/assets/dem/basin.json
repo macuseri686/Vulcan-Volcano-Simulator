@@ -1,0 +1,14 @@
+{
+  "id": "basin",
+  "width": 1536,
+  "height": 1536,
+  "span": 70000,
+  "offset": 1000,
+  "min": 1050.730739420623,
+  "max": 4180.294986657654,
+  "site": {
+    "lat": 37.68,
+    "lon": -118.87
+  },
+  "source": "SRTMGL1 (NASA/USGS, public domain)"
+}

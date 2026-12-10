@@ -1,0 +1,50 @@
+{
+  "textures": {
+    "rock": {
+      "albedo": "/assets/tex/rock_albedo.jpg",
+      "normal": "/assets/tex/rock_normal.jpg",
+      "rough": "/assets/tex/rock_rough.jpg"
+    },
+    "basalt": {
+      "albedo": "/assets/tex/basalt_albedo.jpg",
+      "normal": "/assets/tex/basalt_normal.jpg",
+      "rough": "/assets/tex/basalt_rough.jpg"
+    },
+    "ash": {
+      "albedo": "/assets/tex/ash_albedo.jpg",
+      "normal": "/assets/tex/ash_normal.jpg",
+      "rough": "/assets/tex/ash_rough.jpg"
+    },
+    "snow": {
+      "albedo": "/assets/tex/snow_albedo.jpg",
+      "normal": "/assets/tex/snow_normal.jpg",
+      "rough": "/assets/tex/snow_rough.jpg"
+    },
+    "sand": {
+      "albedo": "/assets/tex/sand_albedo.jpg",
+      "normal": "/assets/tex/sand_normal.jpg",
+      "rough": "/assets/tex/sand_rough.jpg"
+    },
+    "grass": {
+      "albedo": "/assets/tex/grass_albedo.jpg",
+      "normal": "/assets/tex/grass_normal.jpg",
+      "rough": "/assets/tex/grass_rough.jpg"
+    },
+    "forest": {
+      "albedo": "/assets/tex/forest_floor_albedo.jpg",
+      "normal": "/assets/tex/forest_floor_normal.jpg"
+    },
+    "detail": {
+      "albedo": "/assets/tex/detail_albedo.jpg",
+      "normal": "/assets/tex/detail_normal.jpg",
+      "rough": "/assets/tex/detail_rough.jpg"
+    }
+  },
+  "hdri": {
+    "day": "/assets/hdri/day.hdr",
+    "crisp": "/assets/hdri/crisp.hdr",
+    "sunset": "/assets/hdri/sunset.hdr",
+    "overcast": "/assets/hdri/overcast.hdr"
+  },
+  "generated": "2026-11-19T07:25:21.280Z"
+}

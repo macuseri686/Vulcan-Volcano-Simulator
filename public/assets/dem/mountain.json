@@ -1,0 +1,14 @@
+{
+  "id": "mountain",
+  "width": 1536,
+  "height": 1536,
+  "span": 70000,
+  "offset": 1000,
+  "min": 50.04491429682394,
+  "max": 4388.327125150848,
+  "site": {
+    "lat": 46.78,
+    "lon": -121.83
+  },
+  "source": "SRTMGL1 (NASA/USGS, public domain)"
+}
