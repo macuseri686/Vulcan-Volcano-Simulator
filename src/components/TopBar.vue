@@ -50,7 +50,16 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside))
             <label class="check-control"><input type="checkbox" :checked="state.roam" @change="actions.setRoam(($event.target as HTMLInputElement).checked)" />Free camera <kbd>C</kbd></label>
           </fieldset>
           <label class="setting-label" for="solar-time">Time of day <span>{{ timeLabel }}</span></label>
-          <input id="solar-time" class="native-range" type="range" min="5.5" max="20" step="0.1" :value="state.hour" @input="actions.setHour(Number(($event.target as HTMLInputElement).value))" />
+          <input id="solar-time" class="native-range" type="range" min="0" max="23.9" step="0.1" :value="state.hour" @input="actions.setHour(Number(($event.target as HTMLInputElement).value))" />
+          <label class="setting-label" for="weather">Weather</label>
+          <select id="weather" :value="state.weather" @change="actions.setAtmosphere(($event.target as HTMLSelectElement).value as typeof state.weather, state.fogDensity, state.fogColor)">
+            <option value="clear">Fair weather</option><option value="fog">Rolling fog</option><option value="snow">Snowstorm</option><option value="storm">Thunderstorm &amp; rain</option>
+          </select>
+          <label class="setting-label" for="fog-density">Atmosphere density</label>
+          <input id="fog-density" class="native-range" type="range" min="0" max="3" step="0.05" :value="state.fogDensity" @input="actions.setAtmosphere(state.weather, Number(($event.target as HTMLInputElement).value), state.fogColor)" />
+          <label class="setting-label" for="fog-color">Atmosphere tint
+            <input id="fog-color" type="color" :value="state.fogColor" @input="actions.setAtmosphere(state.weather, state.fogDensity, ($event.target as HTMLInputElement).value)" />
+          </label>
           <label class="setting-label" for="render-quality">Render quality</label>
           <select id="render-quality" :value="state.quality" @change="actions.setQuality(($event.target as HTMLSelectElement).value as typeof state.quality)">
             <option value="cinematic">Cinematic</option><option value="high">High</option><option value="balanced">Balanced</option>

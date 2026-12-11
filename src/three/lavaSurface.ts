@@ -45,6 +45,9 @@ export const lavaFragment = /* glsl */ `
   #include <fog_pars_fragment>
   uniform float uTime;
   uniform float uHeat;
+  uniform float uRadiance;
+  uniform float uTemperature;
+  uniform float uDaylight;
   uniform float uReveal;
   uniform float uLake;
   uniform float uSeed;
@@ -97,14 +100,15 @@ export const lavaFragment = /* glsl */ `
     melt *= mix(0.18, 1.0, margin);
     float heat = clamp(uHeat, 0.0, 1.0);
     float temperature = clamp(melt * 0.9 + grain * 0.28, 0.0, 1.0);
-    vec3 incandescent = mix(vec3(0.85, 0.018, 0.001), vec3(3.6, 0.58, 0.026), temperature);
-    vec3 cold = vec3(0.018, 0.016, 0.015) * (0.65 + grain);
+    float thermalColor = smoothstep(700.0, 1200.0, uTemperature);
+    vec3 incandescent = mix(vec3(0.85, 0.018, 0.001), vec3(5.2, 2.1, 0.5), temperature * thermalColor);
+    vec3 cold = vec3(0.018, 0.016, 0.015) * (0.65 + grain) * uDaylight;
     // Real HDR radiance feeds bloom; dark plates still have a cool, rough skin.
-    vec3 col = cold + incandescent * pow(max(melt, 0.0), 1.45) * pow(heat, 1.7);
+    vec3 col = cold + incandescent * pow(max(melt, 0.0), 1.45) * uRadiance;
     // Shape-from-relief on close crust, not a perfectly flat printed sheet.
     vec3 view = normalize(cameraPosition - vSurface);
     float roughLight = clamp(dot(n, normalize(vec3(-0.4, 0.8, 0.3))), 0.0, 1.0);
-    col += vec3(0.045, 0.037, 0.03) * raft * roughLight * (0.4 + grain);
+    col += vec3(0.045, 0.037, 0.03) * raft * roughLight * (0.4 + grain) * uDaylight;
     col += vec3(0.13, 0.035, 0.004) * pow(max(0.0, 1.0 - abs(dot(view, n))), 3.0) * heat;
     gl_FragColor = vec4(col, 1.0);
     #include <tonemapping_fragment>

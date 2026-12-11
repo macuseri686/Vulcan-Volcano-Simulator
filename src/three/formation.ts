@@ -4,10 +4,14 @@ import { FORMATION_EVENTS, eventProgress, type FormationEvent, type FormationPro
 import { fissureTrace } from '../sim/terrainMath'
 import { displayedFlowLifecycle, formationLayerOrder, spillRoute, lavaEpisodes, poolFootprint, poolSurfaceState, poolFeeder, formationSheetSize, sheetFootprint, sampleFootprint, lavaFumeRate, type LavaEpisode, type LayerClock } from './formationFlow'
 import { drapeGeometrySteps } from './drape'
-import { clamp, mulberry32, smoothstep } from '../lib/noise'
+import { clamp, mulberry32, smoothstep, GLSL_NOISE } from '../lib/noise'
 import { FOREST_GROUND_GLSL } from './forestGround'
 import { lavaVertex, lavaFragment } from './lavaSurface'
 import type { Terrain } from './terrain'
+import { lavaRadiance } from '../sim/lighting'
+import { linkDaylight } from './daylight'
+import { rockGeometry } from './rockGeometry'
+import { formationJetShape, formationClastRate, formationClastHeat } from './formationJet'
 
 type Flow = { mesh: THREE.Mesh; event: FormationEvent; u: Record<string, THREE.IUniform>; frozen: boolean; center: { x: number; z: number }[]; preparation?: Generator<void, THREE.BufferGeometry>; poolDepth?: number; poolOutlet?: { x: number; z: number }[]; deposited?: number; poolOrigin?: { x: number; z: number }; feeder?: Flow; feedOnly?: boolean; clock?: LayerClock; rockSamples?: { id: number; arrival: number }[]; rockCursor?: number; rockTriangles?: { index: number; arrival: number }[]; triangleCursor?: number; fumeBudget?: number }
 type Clast = {
@@ -31,6 +35,9 @@ export class FormationSystem {
   private groundwater: THREE.Mesh | null = null
   private particles: Clast[] = []
   private puffs: Puff[] = []
+  private smokeActivity = 0
+  /** Smoothed 0..1 presence of visible smoke/steam/ash puffs. */
+  get activity() { return this.smokeActivity }
   private budgets: number[] = []
   /** Lava flows are routed and built only when their event first activates, so
    * each stream emplaces on the surface as it was at that moment of growth. */
@@ -43,25 +50,43 @@ export class FormationSystem {
   private readonly heat = new THREE.InstancedBufferAttribute(new Float32Array(this.capacity), 1)
   private readonly clasts: THREE.InstancedMesh
   private readonly smoke: THREE.Points
+  get smokeObject() { return this.smoke }
   private readonly puffPositions = new Float32Array(512 * 3)
   private readonly puffSizes = new Float32Array(512)
   private readonly puffAlphas = new Float32Array(512)
+  private readonly lights = Array.from({ length: 3 }, () => new THREE.PointLight(0xff681a, 0, 1600, 2))
+  readonly heatSources = Array.from({ length: 3 }, () => ({ position: new THREE.Vector3(), radius: 100, power: 0 }))
+  private readonly daylightUniform = { value: 1 }
+  private readonly jetDirection = new THREE.Vector3()
+  private readonly jetAxis = new THREE.Vector3(0, 1, 0)
+  private readonly clastLightPosition = new THREE.Vector3()
+  private clastLightPower = 0
 
   constructor(private terrain: Terrain) {
-    const geometry = new THREE.IcosahedronGeometry(1, 1)
+    this.group.add(...this.lights)
+    const geometry = rockGeometry(4817, 2)
     geometry.setAttribute('aHeat', this.heat)
-    const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true })
+    const material = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .88, vertexColors: true })
     material.onBeforeCompile = shader => {
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute float aHeat;\nvarying float vClastHeat;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvClastHeat=aHeat;')
+        .replace('#include <common>', '#include <common>\nattribute float aHeat;\nvarying float vClastHeat;\nvarying vec3 vClastPosition;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvClastHeat=aHeat;\nvClastPosition=position;')
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', '#include <common>\nvarying float vClastHeat;')
-        .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += vec3(2.8,.28,.008)*pow(vClastHeat,2.0);')
+        .replace('#include <common>', `#include <common>\nvarying float vClastHeat;\nvarying vec3 vClastPosition;\n${GLSL_NOISE}`)
+        .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+          float skin = vfbm(vClastPosition.xy*4.6+vClastPosition.z*2.7);
+          float cracks = 1.-smoothstep(.018,.085,abs(skin-.47));
+          float hot = smoothstep(.05,.95,vClastHeat);
+          vec3 clastRadiance = mix(vec3(2.,.025,.001),vec3(12.,3.8,.6),hot);
+          totalEmissiveRadiance += clastRadiance * pow(vClastHeat,2.4) * (.22+cracks*.85+smoothstep(.48,.72,skin)*.5);
+          diffuseColor.rgb *= .18+skin*.32;
+        `)
     }
     this.clasts = new THREE.InstancedMesh(geometry, material, this.capacity)
     this.clasts.count = 0
     this.clasts.frustumCulled = false
+    this.clasts.castShadow = true
+    this.clasts.receiveShadow = true
     this.clasts.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
     this.group.add(this.clasts)
 
@@ -189,6 +214,7 @@ export class FormationSystem {
     const u = {
       ...THREE.UniformsLib.fog,
       uTime: { value: 0 }, uHeat: { value: 1 }, uReveal: { value: 0 },
+      uRadiance: { value: 1 }, uTemperature: { value: 1140 }, uDaylight: { value: 1 },
       uLake: { value: 1 }, uSeed: { value: event.start * 31 },
       uFade: { value: 1 }, uLevel: { value: origin.y }, uPonded: { value: 0 },
       uMaxDepth: { value: Math.min(6, depth * .25) },
@@ -349,6 +375,7 @@ export class FormationSystem {
     const u = {
       ...THREE.UniformsLib.fog,
       uTime: { value: 0 }, uHeat: { value: 1 }, uReveal: { value: 0 },
+      uRadiance: { value: 1 }, uTemperature: { value: 1140 }, uDaylight: { value: 1 },
       uLake: { value: 0 }, uSeed: { value: event.angle },
       tForestGround: { value: this.terrain.forestSurfaceTexture },
       uLift: { value: feedOnly ? 1.5 : Math.max(3, this.type.profile.height * .004) },
@@ -425,18 +452,22 @@ export class FormationSystem {
     const radius = this.type.profile.radius
     const fall = kind === 'extrusion'
     const pillow = kind === 'pillow'
-    const distance = kind === 'lava' ? this.type.profile.crater * (.1 + random() * .6)
+    const jet = kind === 'lava' || kind === 'tephra'
+      ? formationJetShape(kind, this.type.id, radius, this.type.profile.crater, this.type.profile.height, random) : null
+    const distance = jet ? jet.distance
       : kind === 'steam-blast' ? this.type.profile.crater * (1.1 + random() * 1.5)
       : radius * (pillow ? .08 + random() * .7 : fall ? .45 + random() * .6 : .16 + random() * .75)
-    const x0 = fall ? Math.cos(angle) * radius * .25 : vent.x
-    const z0 = fall ? Math.sin(angle) * radius * .25 : vent.z
+    const sourceRadius = jet ? Math.max(3, this.type.profile.crater * .025) * Math.sqrt(random()) : 0
+    const sourceAngle = random() * Math.PI * 2
+    const x0 = fall ? Math.cos(angle) * radius * .25 : vent.x + Math.cos(sourceAngle) * sourceRadius
+    const z0 = fall ? Math.sin(angle) * radius * .25 : vent.z + Math.sin(sourceAngle) * sourceRadius
     const particle: Clast = {
       kind, x0, z0, y0: this.terrain.renderedHeight(x0, z0) + (fall ? 30 : 12),
       x1: vent.x + Math.cos(angle) * distance, z1: vent.z + Math.sin(angle) * distance,
       age: 0, flight: pillow ? .6 : fall ? 1.8 : 1.1 + random() * .7,
-      peak: kind === 'lava' ? 70 + random() * (this.type.id === 'fissure' ? 200 : 80)
+      peak: jet ? jet.peak
         : kind === 'steam-blast' ? 120 + random() * 220 : fall || pillow ? 0 : this.type.profile.height * (.25 + random() * .45) + 100,
-      size: pillow ? radius * (.008 + random() * .009) : fall ? 16 + random() * 25 : 8 + random() * 16,
+      size: jet ? jet.size : pillow ? radius * (.008 + random() * .009) : fall ? 16 + random() * 25 : 8 + random() * 16,
       spin: random() * 8,
     }
     if (this.particles.length < this.capacity) this.particles.push(particle)
@@ -512,8 +543,7 @@ export class FormationSystem {
     for (let i = 0; i < events.length; i++) {
       const e = events[i], local = eventProgress(e, progress)
       if (progress < e.start || progress >= e.end || e.process === 'collapse' || e.process === 'fracture' || e.process === 'resurgence') continue
-      const rate = e.process === 'tephra' ? (this.type.id === 'cinder' ? 180 : 100)
-        : e.process === 'steam-blast' ? 110 : e.process === 'pillow' ? 35 : e.process === 'extrusion' ? 35 : 30
+      const rate = formationClastRate(e.process, this.type.id)
       this.budgets[i] += dt * rate * (e.process === 'lava' ? .6 : .4 + .6 * Math.sin(local * Math.PI) ** 2)
       for (let n = 0; n < 20 && this.budgets[i] >= 1; n++, this.budgets[i]--) this.spawn(e)
     }
@@ -630,10 +660,15 @@ export class FormationSystem {
     }
     this.updateClasts(dt)
     this.updatePuffs(dt, pointScale)
+    // Audio follows the visible plumes: smooth the live puff population.
+    const target = Math.min(1, this.puffs.length / 48)
+    this.smokeActivity += (target - this.smokeActivity) * Math.min(1, dt * 2)
   }
 
   private updateClasts(dt: number) {
     let count = 0
+    let lightWeight = 0
+    this.clastLightPosition.set(0, 0, 0)
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const c = this.particles[i]
       c.age += dt
@@ -649,12 +684,22 @@ export class FormationSystem {
         : c.kind === 'extrusion' ? ground + c.size * .6
           : Math.max(ground + c.size * .4, c.y0 * (1 - t) + target * t + 4 * c.peak * t * (1 - t))
       const size = c.size * (pillow ? smoothstep(0, .55, c.age) : 1 - smoothstep(c.flight + .5, c.flight + 1.4, c.age))
+      const heat = formationClastHeat(c.kind, c.age, c.flight)
       this.dummy.position.set(x, y, z)
       this.dummy.rotation.set(c.spin + t * 4, c.spin * .8, t * 5)
       this.dummy.scale.set(size * (pillow ? 1.35 : 1), size * (pillow ? .6 : .8), size)
+      if ((c.kind === 'lava' || c.kind === 'tephra') && t < 1) {
+        // Molten spatter stretches along its flight, with irregular crusted
+        // silhouettes. It is not an upright faceted ball.
+        this.jetDirection.set(c.x1-c.x0, target-c.y0+4*c.peak*(1-2*t), c.z1-c.z0).normalize()
+        this.dummy.quaternion.setFromUnitVectors(this.jetAxis, this.jetDirection)
+        this.dummy.scale.set(size*.75, size*(1.2+heat*.55), size*.8)
+        const weight = heat * heat
+        this.clastLightPosition.addScaledVector(this.dummy.position, weight)
+        lightWeight += weight
+      }
       this.dummy.updateMatrix()
       this.clasts.setMatrixAt(count, this.dummy.matrix)
-      const heat = c.kind === 'steam-blast' || c.kind === 'extrusion' ? 0 : 1 - smoothstep(.1, pillow ? 1 : c.flight + .5, c.age)
       this.color.setRGB(.12 + heat * .42, .09 + heat * .08, .065)
       this.clasts.setColorAt(count, this.color)
       this.heat.setX(count, heat)
@@ -664,6 +709,8 @@ export class FormationSystem {
     this.clasts.instanceMatrix.needsUpdate = true
     if (this.clasts.instanceColor) this.clasts.instanceColor.needsUpdate = true
     this.heat.needsUpdate = true
+    this.clastLightPower = Math.min(1, lightWeight / 90)
+    if (lightWeight > 0) this.clastLightPosition.divideScalar(lightWeight)
   }
 
   private updatePuffs(dt: number, pointScale: number) {
@@ -700,7 +747,41 @@ export class FormationSystem {
     if (this.groundwater) this.groundwater.visible = false
   }
 
+  setDaylight(daylight: number) {
+    this.daylightUniform.value = daylight
+    linkDaylight(this.smoke, this.daylightUniform)
+    let index = 0
+    for (const light of this.lights) light.intensity = 0
+    for (const source of this.heatSources) source.power = 0
+    for (const flow of this.flows) {
+      const thermal = lavaRadiance(flow.u.uHeat.value)
+      flow.u.uRadiance.value = thermal.power
+      flow.u.uTemperature.value = thermal.celsius
+      flow.u.uDaylight.value = daylight
+      if (!flow.mesh.visible || thermal.power < .01 || index >= this.lights.length || !flow.center.length) continue
+      const source = this.heatSources[index]
+      const light = this.lights[index++]
+      const point = flow.center[Math.floor(clamp(flow.u.uReveal.value * .6, 0, 1) * (flow.center.length - 1))]
+      light.position.set(point.x, this.terrain.renderedHeight(point.x, point.z) + 30, point.z)
+      light.intensity = thermal.power * flow.u.uFade.value * 1.5e5
+      source.position.copy(light.position)
+      source.power = thermal.power * flow.u.uFade.value
+      source.radius = Math.max(50, this.type.profile.radius * .03)
+    }
+    if (this.group.visible && this.clastLightPower > .001 && index < this.lights.length) {
+      const light = this.lights[index], source = this.heatSources[index]
+      light.position.copy(this.clastLightPosition)
+      light.intensity = this.clastLightPower * 2e5
+      source.position.copy(light.position)
+      source.power = this.clastLightPower
+      source.radius = Math.max(75, this.type.profile.crater * .35)
+    }
+  }
+
   clear() {
+    for (const light of this.lights) light.intensity = 0
+    for (const source of this.heatSources) source.power = 0
+    this.clastLightPower = 0
     this.group.visible = false
     for (const mesh of [...this.flows.map(f => f.mesh), ...this.roof.map(b => b.mesh), ...this.extrusions.map(l => l.mesh), ...(this.groundwater ? [this.groundwater] : [])]) {
       this.group.remove(mesh)
@@ -708,6 +789,7 @@ export class FormationSystem {
       ;(mesh.material as THREE.Material).dispose()
     }
     this.flows = []; this.roof = []; this.extrusions = []; this.groundwater = null; this.particles = []; this.puffs = []
+    this.smokeActivity = 0
     this.clasts.count = 0
     this.smoke.geometry.setDrawRange(0, 0)
   }
@@ -719,5 +801,6 @@ export class FormationSystem {
     this.clasts.dispose()
     this.smoke.geometry.dispose()
     ;(this.smoke.material as THREE.Material).dispose()
+    for (const light of this.lights) light.dispose()
   }
 }

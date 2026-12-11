@@ -2,6 +2,10 @@ export interface VolcanoRecordings {
   impact?: AudioBuffer
   blast?: AudioBuffer
   ambience?: AudioBuffer
+  /** Sustained tremor/rumble bed during formation, not a blast. */
+  rumble?: AudioBuffer
+  /** Ongoing eruption roar/rumble bed, distinct from the formation tremor. */
+  roar?: AudioBuffer
 }
 
 /** Local, licensed assets only. Failure leaves the procedural engine intact. */
@@ -14,19 +18,23 @@ export async function loadVolcanoRecordings(context: BaseAudioContext): Promise<
     if (!response.ok) throw new Error(`Audio asset: ${response.status}`)
     return context.decodeAudioData(await response.arrayBuffer())
   }
-  const [blast, ambience, impact] = await Promise.allSettled([
+  const [blast, ambience, impact, rumble, roar] = await Promise.allSettled([
     load('st-helens-blast'), load('volcano-ambience'), load('chunky-explosion'),
+    load('volcano-rumble'), load('volcano-roar'),
   ])
   return {
     impact: impact.status === 'fulfilled' ? impact.value : undefined,
     blast: blast.status === 'fulfilled' ? blast.value : undefined,
     ambience: ambience.status === 'fulfilled' ? seamlessRecording(context, ambience.value) : undefined,
+    // A longer crossfade hides the seam of a low-frequency tremor loop.
+    rumble: rumble.status === 'fulfilled' ? seamlessRecording(context, rumble.value, 4) : undefined,
+    roar: roar.status === 'fulfilled' ? seamlessRecording(context, roar.value, 4) : undefined,
   }
 }
 
 /** Overlap the end into the beginning; no hard seam or silent loop gap. */
-export function seamlessRecording(context: BaseAudioContext, input: AudioBuffer) {
-  const overlap = Math.min(Math.floor(input.sampleRate * 1.5), Math.floor(input.length / 4))
+export function seamlessRecording(context: BaseAudioContext, input: AudioBuffer, overlapSeconds = 1.5) {
+  const overlap = Math.min(Math.floor(input.sampleRate * overlapSeconds), Math.floor(input.length / 4))
   const length = input.length - overlap
   const output = context.createBuffer(input.numberOfChannels, length, input.sampleRate)
   for (let c = 0; c < input.numberOfChannels; c++) {

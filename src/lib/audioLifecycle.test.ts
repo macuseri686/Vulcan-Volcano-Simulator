@@ -3,13 +3,24 @@ import type { VolcanoSoundState } from './volcanoSound'
 
 const calls = vi.hoisted(() => ({
   update: vi.fn(), blast: vi.fn(), reset: vi.fn(), dispose: vi.fn(),
+  weatherUpdate: vi.fn(), thunder: vi.fn(), weatherReset: vi.fn(), weatherDispose: vi.fn(),
+  volcanoUpdate: vi.fn(), volcanoSetRecordings: vi.fn(),
+}))
+vi.mock('./weatherAudio', () => ({
+  WeatherAudioEngine: class {
+    update = calls.weatherUpdate
+    thunder = calls.thunder
+    reset = calls.weatherReset
+    dispose = calls.weatherDispose
+  },
 }))
 vi.mock('./eruptionAudio', () => ({
   EruptionAudioEngine: class {
-    update = calls.update
+    update = calls.volcanoUpdate
     blast = calls.blast
     reset = calls.reset
     dispose = calls.dispose
+    setRecordings = calls.volcanoSetRecordings
   },
 }))
 
@@ -71,7 +82,7 @@ describe('sound controls and lifecycle', () => {
     expect(calls.update).not.toHaveBeenCalled()
     expect(calls.blast).not.toHaveBeenCalled()
     expect(await audio.enableAudio()).toBe(true)
-    expect(calls.update).toHaveBeenCalledWith(state)
+    expect(calls.volcanoUpdate).toHaveBeenCalledWith(state)
     expect(calls.blast).not.toHaveBeenCalled()
     audio.openingBlast(state)
     expect(calls.blast).toHaveBeenCalledTimes(1)
@@ -82,7 +93,7 @@ describe('sound controls and lifecycle', () => {
     audio.openingBlast(state)
     expect(calls.blast).toHaveBeenCalledTimes(1)
     expect(await audio.enableAudio()).toBe(true)
-    expect(calls.update).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'shield' }))
+    expect(calls.volcanoUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'shield' }))
     audio.disposeAudio()
     expect(created.state).toBe('closed')
     expect(calls.dispose).toHaveBeenCalledTimes(1)
@@ -111,5 +122,28 @@ describe('sound controls and lifecycle', () => {
     const audio = await import('./audio')
     expect(await audio.enableAudio()).toBe(false)
     expect(audio.audioReady()).toBe(false)
+  })
+
+  it('resumes the current weather but never replays missed thunder after mute', async () => {
+    const audio = await import('./audio')
+    const strike = { distance: 3430, pan: .4 }
+    audio.updateWeatherAudio({ kind: 'storm', wind: 30 })
+    audio.weatherThunder(strike)
+    expect(calls.weatherUpdate).not.toHaveBeenCalled()
+    expect(calls.thunder).not.toHaveBeenCalled()
+    await audio.enableAudio()
+    expect(calls.weatherUpdate).toHaveBeenLastCalledWith({ kind: 'storm', wind: 30 })
+    expect(calls.thunder).not.toHaveBeenCalled()
+    audio.weatherThunder(strike)
+    expect(calls.thunder).toHaveBeenCalledTimes(1)
+    audio.setAudioEnabled(false)
+    expect(calls.weatherReset).toHaveBeenCalled()
+    audio.weatherThunder(strike)
+    audio.updateWeatherAudio({ kind: 'snow', wind: 40 })
+    await audio.enableAudio()
+    expect(calls.weatherUpdate).toHaveBeenLastCalledWith({ kind: 'snow', wind: 40 })
+    expect(calls.thunder).toHaveBeenCalledTimes(1)
+    audio.disposeAudio()
+    expect(calls.weatherDispose).toHaveBeenCalledTimes(1)
   })
 })

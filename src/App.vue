@@ -51,6 +51,7 @@ function bridgeFor(s: VolcanoScene): SceneBridge {
         else setAudioEnabled(state.sound)
       })
       s.start()
+      s.setAtmosphere(state.weather, state.fogDensity, state.fogColor)
       s.setAutoOrbit(state.autoOrbit)
       s.setRoam(state.roam)
     },
@@ -68,6 +69,9 @@ function bridgeFor(s: VolcanoScene): SceneBridge {
     },
     setHour(hour) {
       s.setHour(hour)
+    },
+    setAtmosphere(weather, density, color) {
+      s.setAtmosphere(weather, density, color)
     },
     setQuality(q: Quality) {
       s.setQuality(q)

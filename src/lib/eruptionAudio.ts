@@ -125,6 +125,10 @@ export class EruptionAudioEngine {
   private disposed = false
   private recordings: VolcanoRecordings = {}
   private recordedBed: Bed | null = null
+  /** Sustained tremor bed during formation, from volcano-rumble.ogg. */
+  private recordedRumble: Bed | null = null
+  /** Ongoing eruption roar bed, from volcano-roar.ogg. */
+  private recordedRoar: Bed | null = null
 
   constructor(private context: BaseAudioContext, destination: AudioNode) {
     this.buffers = {
@@ -171,6 +175,32 @@ export class EruptionAudioEngine {
       this.recordedBed = null
     }
     this.recordings = recordings
+    if (this.recordedRumble) {
+      this.recordedRumble.source.stop()
+      for (const node of Object.values(this.recordedRumble)) node.disconnect()
+      this.recordedRumble = null
+    }
+    const recorded = (buffer: AudioBuffer, highpassHz: number, lowpassHz: number): Bed => {
+      const source = this.context.createBufferSource()
+      source.buffer = buffer
+      source.loop = true
+      source.playbackRate.value = 1
+      const highpass = this.context.createBiquadFilter()
+      highpass.type = 'highpass'
+      highpass.frequency.value = highpassHz
+      const filter = this.context.createBiquadFilter()
+      filter.type = 'lowpass'
+      filter.frequency.value = lowpassHz
+      filter.Q.value = 0.5
+      const gain = this.context.createGain()
+      gain.gain.value = 0
+      const pan = this.context.createStereoPanner()
+      source.connect(highpass).connect(filter).connect(gain).connect(pan).connect(this.air)
+      source.start()
+      return { source, highpass, filter, gain, pan }
+    }
+    if (recordings.rumble) this.recordedRumble = recorded(recordings.rumble, 18, 520)
+    if (recordings.roar) this.recordedRoar = recorded(recordings.roar, 24, 1400)
     if (!recordings.ambience) return
     const source = this.context.createBufferSource()
     source.buffer = recordings.ambience
@@ -207,12 +237,17 @@ export class EruptionAudioEngine {
     const forming = state.phase === 'forming'
     const deepRumble = catastrophic || forming || state.kind === 'shield'
     this.air.frequency.setTargetAtTime(mix.cutoff, now, 0.35)
+    let rumbleLevel = 0
     LAYERS.forEach((layer, i) => {
       const bed = this.beds.get(layer)!
-      const swell = 0.72 + variation(state.time * [0.35, 0.8, 1.4, 0.9, 0.45, 2.1][i], i + 1) * 0.5
+      // The rumble bed stays steadier: a deeper swell read as intermittent.
+      const swell = (layer === 'rumble' ? 0.86 : 0.72) +
+        variation(state.time * [0.35, 0.8, 1.4, 0.9, 0.45, 2.1][i], i + 1) *
+        (layer === 'rumble' ? 0.24 : 0.5)
       const modulated = catastrophic && (layer === 'rumble' || layer === 'jet')
       const modulation = eruptionModulation(state.time, layer === 'rumble' ? 37 : 41)
       const weight = forming && layer === 'rumble' ? 1.1
+        : forming && layer === 'steam' ? 1.0
         : catastrophic && layer === 'rumble' ? 1.85
         : state.kind === 'shield' && layer === 'rumble' ? 1.3
         : catastrophic && layer === 'jet' ? 0.85 : [0.85, 0.60, 0.50, 0.20, 0.75, 0.23][i]
@@ -232,6 +267,7 @@ export class EruptionAudioEngine {
         bed.source.playbackRate.setTargetAtTime(deepRumble ? 0.62 : 0.91, now, 0.4)
         bed.highpass.frequency.setTargetAtTime(deepRumble ? 22 : 24, now, 0.25)
       }
+      if (layer === 'rumble') rumbleLevel = gain
       bed.gain.gain.setTargetAtTime(gain, now, modulated ? 0.065 : layer === 'steam' ? 0.18 : 0.32)
       bed.pan.pan.setTargetAtTime(clamp(mix.pan + (i - 2.5) * mix.profile.width * 0.10, -0.95, 0.95), now, 0.4)
       const frequency = layer === 'rumble' ? forming ? 72 : mix.profile.rumbleHz * (deepRumble ? 0.78 : 2.2)
@@ -244,6 +280,22 @@ export class EruptionAudioEngine {
         : modulated ? modulation.cutoff : 0.88 + swell * 0.16
       bed.filter.frequency.setTargetAtTime(frequency * spectralMotion, now, modulated ? 0.09 : 0.3)
     })
+    const sustained = state.phase === 'erupting'
+      ? this.recordedRoar ?? this.recordedRumble
+      : this.recordedRumble
+    if (this.recordedRumble || this.recordedRoar) {
+      // Only the bed matching the current phase sounds; the other rests so
+      // formation tremor and eruption roar never overlap. The opening blast
+      // path is untouched and still uses the pressure/impact recordings.
+      // Recorded beds carry more level than the synthetic shells they replace.
+      const bedLevel = Math.min(1.6, rumbleLevel * 1.7)
+      for (const bed of [this.recordedRumble, this.recordedRoar]) {
+        if (!bed) continue
+        bed.gain.gain.setTargetAtTime(bed === sustained ? bedLevel : 0, now, 0.32)
+        if (bed === sustained) bed.pan.pan.setTargetAtTime(mix.pan, now, 0.4)
+      }
+      this.beds.get('rumble')!.gain.gain.setTargetAtTime(0, now, 0.32)
+    }
     if (this.recordedBed) {
       const bed = this.recordedBed
       const modulation = eruptionModulation(state.time, 53)
@@ -417,8 +469,9 @@ export class EruptionAudioEngine {
       bed.gain.gain.setValueAtTime(level, now)
       bed.gain.gain.setTargetAtTime(0, now, 0.035)
     }
-    if (this.recordedBed) {
-      const gain = this.recordedBed.gain.gain
+    for (const bed of [this.recordedBed, this.recordedRumble, this.recordedRoar]) {
+      if (!bed) continue
+      const gain = bed.gain.gain
       const level = gain.value
       gain.cancelScheduledValues(now)
       gain.setValueAtTime(level, now)
@@ -452,6 +505,16 @@ export class EruptionAudioEngine {
       this.recordedBed.source.stop()
       for (const node of Object.values(this.recordedBed)) node.disconnect()
       this.recordedBed = null
+    }
+    if (this.recordedRumble) {
+      this.recordedRumble.source.stop()
+      for (const node of Object.values(this.recordedRumble)) node.disconnect()
+      this.recordedRumble = null
+    }
+    if (this.recordedRoar) {
+      this.recordedRoar.source.stop()
+      for (const node of Object.values(this.recordedRoar)) node.disconnect()
+      this.recordedRoar = null
     }
     this.recordings = {}
     for (const voice of this.voices) for (const node of voice.nodes) node.disconnect()

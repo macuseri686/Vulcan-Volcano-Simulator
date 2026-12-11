@@ -309,6 +309,8 @@ export class AssetLibrary {
   cloud!: THREE.Texture
   cloudField!: THREE.Texture
   private hdri = new Map<string, THREE.Texture>()
+  private panoramas = new Map<string, THREE.Texture>()
+  private probes = new Map<string, THREE.WebGLRenderTarget>()
   private pmrem: THREE.PMREMGenerator
 
   constructor(private renderer: THREE.WebGLRenderer) {
@@ -385,7 +387,8 @@ export class AssetLibrary {
       const tex = await loader.loadAsync(url)
       tex.mapping = THREE.EquirectangularReflectionMapping
       const rt = this.pmrem.fromEquirectangular(tex)
-      tex.dispose()
+      this.panoramas.set(key, tex)
+      this.probes.set(key, rt)
       this.hdri.set(key, rt.texture)
       return rt.texture
     } catch {
@@ -393,9 +396,14 @@ export class AssetLibrary {
     }
   }
 
+  skyPanorama(key: string) { return this.panoramas.get(key) ?? null }
+
   dispose() {
     this.pmrem.dispose()
-    for (const t of this.hdri.values()) t.dispose()
+    for (const probe of this.probes.values()) probe.dispose()
+    for (const t of this.panoramas.values()) t.dispose()
+    this.probes.clear()
+    this.panoramas.clear()
     this.hdri.clear()
     const textures = new Set<THREE.Texture>()
     for (const set of Object.values(this.textures ?? {})) {

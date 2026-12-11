@@ -42,5 +42,79 @@ by **Digifish / digifishmusic**, based on the recording by **DaveInCamas**.
 - Changes: original Commons Ogg retained; runtime loop crossfade, pitch
   adjustment, filtering, modulation and blending with procedural bass/roar.
 
-Both files are served locally; there are no runtime requests to external audio
-services. The simulator retains procedural sound if either asset fails to load.
+## weather-rain.ogg
+
+"230405 Rain heavy, concrete, trees, M10 ParaEM272s, Toronto 7am" by **TRP**.
+
+- Source: https://freesound.org/people/TRP/sounds/717843/
+- License: **CC0 1.0 Universal**
+  https://creativecommons.org/publicdomain/zero/1.0/
+- Taken from the public HQ preview; loudness-normalised and encoded as
+  44.1 kHz stereo Ogg. A built-in-microphone rain recording was replaced
+  because its broadband hiss read as static rather than rain.
+- Changes: loudness normalisation (-22 LUFS), Ogg Vorbis encoding, runtime
+  seamless loop crossfade. No synthetic rain noise is mixed over it.
+
+## weather-blizzard.ogg
+
+"Wind winter trees variable gusts 70km mono clean 77mel 190208" by **TRP**.
+
+- Source: https://freesound.org/people/TRP/sounds/574565/
+- License: **CC0 1.0 Universal**
+  https://creativecommons.org/publicdomain/zero/1.0/
+- An actual gusting wind recording (Neumann KMR82i). Taken from the public HQ
+  preview, loudness-normalised and encoded as 44.1 kHz stereo Ogg.
+- Changes: loudness normalisation, loop crossfade; runtime gain follows the
+  wind parameter with a smooth ramp.
+
+## weather-cold-wind.ogg
+
+"R27-28-Big Cold Winter Wind" by **craigsmith**.
+
+- Source: https://freesound.org/people/craigsmith/sounds/481148/
+- License: **CC0 1.0 Universal**
+  https://creativecommons.org/publicdomain/zero/1.0/
+- Vendored for attribution completeness; **not currently routed** into the
+  weather mixer. Kept alongside the blizzard bed for future layering.
+
+## weather-thunder-1.ogg / weather-thunder-2.ogg
+
+Actual thunder recordings, used as distance-delayed strike transients:
+
+- "Short_Thunder_Mid" by **SholeColtis**,
+  https://freesound.org/people/SholeColtis/sounds/683421/ — **CC0 1.0**
+- "Thunder 08" by **Emulius**, https://freesound.org/people/Emulius/sounds/744723/ — **CC0 1.0**
+
+Both taken from public HQ previews, loudness-normalised and encoded as
+44.1 kHz stereo Ogg. Runtime panning and distance filtering are applied on
+top; the recordings' own envelopes are preserved.
+
+## volcano-roar.ogg
+
+"NATDAval_Pyroclastic flow. The pines are blown away. Designed 2_EM" by
+**newlocknew**.
+
+- Source: https://freesound.org/people/newlocknew/sounds/674729/
+- License: **Creative Commons Attribution 3.0 Unported**
+  https://creativecommons.org/licenses/by/3.0/
+- A designed pyroclastic-flow roar; loudness-normalised and encoded as
+  44.1 kHz stereo Ogg with a 4-second loop crossfade.
+- Routed only during eruption as the ongoing roar/rumble bed; formation keeps
+  the Yasur tremor and the opening explosion keeps the St. Helens chain.
+
+## volcano-rumble.ogg
+
+"Volcano Mount Yasur, Tanna Island, from the bottom" by **felix.blume**.
+
+- Source: https://freesound.org/people/felix.blume/sounds/663040/
+- License: **CC0 1.0 Universal**
+  https://creativecommons.org/publicdomain/zero/1.0/
+- An actual field recording of sustained volcanic tremor and roar at an active
+  vent. A 90-second window (from 4:00) is loudness-normalised and encoded as
+  44.1 kHz stereo Ogg; the runtime loop crossfades a 4-second seam.
+- Routed as the ongoing rumble bed during formation and eruption; it does not
+  feed the opening explosion, which keeps the St. Helens / Joth blast chain.
+
+All files are served locally; there are no runtime requests to external audio
+services. Missing files remain silent rather than falling back to another
+recording.

@@ -2,9 +2,10 @@ import * as THREE from 'three'
 import { ventActivity } from '../sim/lavaPulse'
 import type { AssetLibrary } from './textures'
 import type { Terrain } from './terrain'
-import { clamp, mulberry32 } from '../lib/noise'
+import { clamp, mulberry32, smoothstep } from '../lib/noise'
 import { rockGeometry } from './rockGeometry'
 import { moltenMaterial } from './molten'
+import { lavaRadiance } from '../sim/lighting'
 
 /* ------------------------------------------------------------------ */
 /* Falling ash                                                         */
@@ -355,13 +356,15 @@ export class Fountains {
     geo.setAttribute('aAlpha', new THREE.BufferAttribute(this.alphas, 1))
     geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 2000, 0), 20000)
 
-    this.u = { tPuff: { value: assets.puff }, uScale: { value: 1200 } }
+    this.u = { ...THREE.UniformsLib.fog, tPuff: { value: assets.puff }, uScale: { value: 1200 } }
     this.mat = new THREE.ShaderMaterial({
       uniforms: this.u,
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      fog: true,
       vertexShader: /* glsl */ `
+        #include <fog_pars_vertex>
         attribute vec3 aColor;
         attribute float aSize;
         attribute float aAlpha;
@@ -369,22 +372,34 @@ export class Fountains {
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = clamp(aSize * uScale / max(-mv.z, 1.0), 1.0, 220.0);
-          gl_Position = projectionMatrix * mv;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(aSize * uScale / max(-mvPosition.z, 1.0), 1.0, 220.0);
+          gl_Position = projectionMatrix * mvPosition;
+          #include <fog_vertex>
           vColor = aColor;
           vAlpha = aAlpha;
         }
       `,
       fragmentShader: /* glsl */ `
+        #include <fog_pars_fragment>
         uniform sampler2D tPuff;
         varying vec3 vColor;
         varying float vAlpha;
         void main() {
           vec2 q = gl_PointCoord * 2.0 - 1.0;
-          float a = exp(-dot(q, q) * 5.0) * vAlpha;
+          float r2=dot(q,q);
+          float core=1.-smoothstep(.015,.28,r2);
+          float a = (exp(-r2 * 5.0)*.5+core*.8) * vAlpha;
           if (a < 0.004) discard;
-          gl_FragColor = vec4(vColor * 1.6, a);
+          vec3 emission=vColor*(1.+core*2.);
+          #ifdef USE_FOG
+            #ifdef FOG_EXP2
+            emission*=exp(-fogDensity*fogDensity*vFogDepth*vFogDepth);
+            #else
+            emission*=1.-smoothstep(fogNear,fogFar,vFogDepth);
+            #endif
+          #endif
+          gl_FragColor = vec4(emission, a);
         }
       `,
     })
@@ -456,9 +471,10 @@ export class Fountains {
       this.positions[i * 3] = b.x
       this.positions[i * 3 + 1] = b.y
       this.positions[i * 3 + 2] = b.z
-      this.colors[i * 3] = 3.2 - lifeN * 2.2
-      this.colors[i * 3 + 1] = 1.15 - lifeN * 0.9
-      this.colors[i * 3 + 2] = 0.22 - lifeN * 0.16
+      const heat = 1 - smoothstep(.3, 1, lifeN)
+      this.colors[i * 3] = heat * (2 + heat * 6)
+      this.colors[i * 3 + 1] = heat * (.04 + heat * 2.8)
+      this.colors[i * 3 + 2] = heat * (.002 + heat * heat * .45)
       this.sizes[i] = b.size * (1 - lifeN * 0.3)
       this.alphas[i] = (1 - lifeN) * 0.9
     }
@@ -662,6 +678,8 @@ interface JetParticle {
 export class LavaJet {
   points: THREE.Points
   molten: THREE.InstancedMesh
+  readonly emissionLights = Array.from({ length: 2 }, () => new THREE.PointLight(0xff792b, 0, 1200, 2))
+  private readonly emissionScores = new Float32Array(2)
   private moltenDummy = new THREE.Object3D()
   private readonly moltenAxis = new THREE.Vector3(0, 1, 0)
   private readonly moltenDirection = new THREE.Vector3()
@@ -706,13 +724,15 @@ export class LavaJet {
     geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 3000, 0), 30000)
     geo.setAttribute('aVelocity', new THREE.BufferAttribute(this.velocities, 3))
 
-    this.u = { tPuff: { value: assets.puff }, uScale: { value: 1200 } }
+    this.u = { ...THREE.UniformsLib.fog, tPuff: { value: assets.puff }, uScale: { value: 1200 } }
     this.mat = new THREE.ShaderMaterial({
       uniforms: this.u,
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
+      fog: true,
       vertexShader: /* glsl */ `
+        #include <fog_pars_vertex>
         attribute vec3 aColor;
         attribute float aSize;
         attribute float aAlpha;
@@ -724,6 +744,8 @@ export class LavaJet {
         varying float vAspect;
         void main() {
           vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vec4 mvPosition=mv;
+          #include <fog_vertex>
           vec2 velocity = (modelViewMatrix * vec4(aVelocity, 0.0)).xy;
           vDirection = normalize(velocity + vec2(0.0001));
           float streak = aSize + min(length(velocity) * 0.012, 4.0);
@@ -735,6 +757,7 @@ export class LavaJet {
         }
       `,
       fragmentShader: /* glsl */ `
+        #include <fog_pars_fragment>
         uniform sampler2D tPuff;
         varying vec3 vColor;
         varying float vAlpha;
@@ -749,7 +772,15 @@ export class LavaJet {
           float core = 1.0 - smoothstep(0.02, 0.28, r2);
           float a = (exp(-r2 * 4.0) * 0.4 + core * 0.8) * vAlpha;
           if (a < 0.004) discard;
-          gl_FragColor = vec4(vColor * (1.0 + core * 1.8), a);
+          vec3 emission=vColor*(1.+core*2.2);
+          #ifdef USE_FOG
+            #ifdef FOG_EXP2
+            emission*=exp(-fogDensity*fogDensity*vFogDepth*vFogDepth);
+            #else
+            emission*=1.-smoothstep(fogNear,fogFar,vFogDepth);
+            #endif
+          #endif
+          gl_FragColor = vec4(emission, a);
         }
       `,
     })
@@ -771,6 +802,7 @@ export class LavaJet {
     )
     this.molten.frustumCulled = false
     this.molten.visible = false
+    this.molten.castShadow = true
     for (let i = 0; i < this.molten.count; i++) this.molten.setColorAt(i, new THREE.Color(1, 0.28, 0.015))
   }
 
@@ -817,6 +849,8 @@ export class LavaJet {
   update(dt: number, time: number) {
     if (!this.active) return
     this.time = time
+    this.emissionScores.fill(0)
+    for (const light of this.emissionLights) light.intensity = 0
     this.syncColumns()
     const activity = this.ventActivity.reduce((sum, value) => sum + value, 0) / Math.max(1, this.vents.length)
     this.accumulator += this.rate * this.rateMultiplier * (0.2 + activity * 1.5) * dt
@@ -878,10 +912,10 @@ export class LavaJet {
       this.positions[i * 3 + 2] = p.z
       this.velocities.set([p.vx, p.vy, p.vz], i * 3)
       // White-hot at birth, orange through the arc, dull red as it falls.
-      const h = p.heat * (1 - lifeN)
-      this.colors[i * 3] = 1.0 + h * 5.5
-      this.colors[i * 3 + 1] = 0.10 + h * 2.4
-      this.colors[i * 3 + 2] = 0.008 + h * h * 0.5
+      const h = p.heat * (1 - smoothstep(.35, 1, lifeN))
+      this.colors[i * 3] = h * (2 + h * 6)
+      this.colors[i * 3 + 1] = h * (.04 + h * 2.8)
+      this.colors[i * 3 + 2] = h * (.002 + h * h * .45)
       this.sizes[i] = p.size * (1.0 - lifeN * 0.5)
       this.alphas[i] = Math.pow(1 - lifeN, 1.4) * 0.85
       if (i < this.molten.count) {
@@ -893,8 +927,18 @@ export class LavaJet {
         dummy.scale.set(radius * (0.85 + p.heat * 0.3), radius * (1.0 + p.heat * 0.25), radius)
         dummy.updateMatrix()
         this.molten.setMatrixAt(i, dummy.matrix)
-        this.moltenColor.setRGB(0.3 + h * 1.5, 0.012 + h * h * 0.36, 0.001 + h * h * h * 0.025)
+        this.moltenColor.setRGB(.15 + h * 2.8, .012 + h * h * .8, .001 + h * h * h * .12)
         this.molten.setColorAt(i, this.moltenColor)
+        const slot = i % this.emissionLights.length
+        const thermal = lavaRadiance(h)
+        const score = thermal.power * p.size
+        if (score > this.emissionScores[slot]) {
+          this.emissionScores[slot] = score
+          const light = this.emissionLights[slot]
+          light.position.set(p.x, p.y, p.z)
+          light.intensity = thermal.power * 1e5
+          light.color.setRGB(1, .1 + thermal.warmth * .3, .01 + thermal.warmth * .05)
+        }
       }
     }
 
@@ -911,6 +955,7 @@ export class LavaJet {
     this.active = false
     this.points.visible = false
     this.molten.visible = false
+    for (const light of this.emissionLights) light.intensity = 0
   }
 
   dispose() {
@@ -918,6 +963,7 @@ export class LavaJet {
     this.mat.dispose()
     this.molten.geometry.dispose()
     ;(this.molten.material as THREE.Material).dispose()
+    for (const light of this.emissionLights) { light.removeFromParent(); light.dispose() }
   }
 }
 
@@ -969,8 +1015,8 @@ export class Debris {
     this.mesh = new THREE.InstancedMesh(geo, mat, count)
     this.mesh.frustumCulled = false
     this.mesh.visible = false
-    this.mesh.castShadow = false
-    this.mesh.receiveShadow = false
+    this.mesh.castShadow = true
+    this.mesh.receiveShadow = true
     for (let i = 0; i < count; i++) {
       this.chunks.push({
         x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0,

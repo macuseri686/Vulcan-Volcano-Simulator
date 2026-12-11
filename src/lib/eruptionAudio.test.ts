@@ -122,6 +122,32 @@ describe('layered eruption synthesis', () => {
     expect(sources.every(source => source.stopped)).toBe(true)
     expect(nodes.every(node => node.disconnected)).toBe(true)
   })
+  it('routes the recorded rumble bed into formation and eruption, muting the synthetic shell', () => {
+    const { context } = audioContext()
+    const engine = new EruptionAudioEngine(context as unknown as BaseAudioContext, new Node() as unknown as AudioNode)
+    const privateEngine = engine as unknown as {
+      recordedRumble: { gain: { gain: { value: number } } } | null
+      recordedRoar: { gain: { gain: { value: number } } } | null
+      beds: Map<string, { gain: { gain: { value: number } } }>
+    }
+    expect(privateEngine.recordedRumble).toBeNull()
+    const roar = eruptionPressure(context as unknown as BaseAudioContext)
+    engine.setRecordings({ rumble: eruptionPressure(context as unknown as BaseAudioContext), roar })
+    expect(privateEngine.recordedRumble).not.toBeNull()
+    engine.update({ ...state, phase: 'forming', progress: 0.5, lava: 0, intensity: 0 })
+    expect(privateEngine.recordedRumble!.gain.gain.value).toBeGreaterThan(0)
+    expect(privateEngine.recordedRoar!.gain.gain.value).toBe(0)
+    expect(privateEngine.beds.get('rumble')!.gain.gain.value).toBe(0)
+    context.currentTime = 1
+    engine.update(state)
+    // Eruption swaps to the distinct roar bed; the formation tremor rests.
+    expect(privateEngine.recordedRoar!.gain.gain.value).toBeGreaterThan(0)
+    expect(privateEngine.recordedRumble!.gain.gain.value).toBe(0)
+    engine.reset()
+    engine.dispose()
+    expect(privateEngine.recordedRumble).toBeNull()
+    expect(privateEngine.recordedRoar).toBeNull()
+  })
   it('varies pressure and timbre irregularly while retaining a continuous bass floor', () => {
     const values = Array.from({ length: 240 }, (_, i) => eruptionModulation(i / 10, 37))
     const amplitudes = values.map(v => v.amplitude)

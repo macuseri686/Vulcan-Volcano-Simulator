@@ -34,6 +34,19 @@ const UV_SCALE = 1150
 const GRID_N = 256
 const GRID_EXTENT = 28000
 
+/** Precomputed blast-scar delta field, baked while the scene idles so the
+ * eruption frames only scale a fixed field instead of re-evaluating the
+ * scar analytic over the whole survey grid (see prepareBlastField). */
+interface BlastField {
+  revision: number
+  base: number
+  target: number
+  gridDelta: Float32Array
+  edificeDelta: Float32Array
+  edificeY0: Float32Array
+  gridC: number
+}
+
 export class Terrain {
   mesh: THREE.Mesh
   geometry: THREE.BufferGeometry
@@ -66,6 +79,9 @@ export class Terrain {
   private normalTick = 0
   private grid: Float32Array | null = null
   private gridDamage = 0
+  private revisionCount = 0
+  private blastField: BlastField | null = null
+  private blastFlushTick = 0
   private rockBoundary = new Float32Array(VERT_COUNT).fill(1)
   private rockRefuge = new Float32Array(VERT_COUNT)
   private rockDistance = new Float32Array(VERT_COUNT)
@@ -686,6 +702,8 @@ export class Terrain {
     this.setLavaHeat(0)
     if (this.uniforms.uLavaFootprintSpan) this.uniforms.uLavaFootprintSpan.value = this.lavaFootprint.half * 2
     this.blastDamage = 0
+    this.revisionCount++
+    this.blastField = null
     this.env = env
     this.type = type
     this.params = params
@@ -817,7 +835,51 @@ export class Terrain {
     this.geometry.computeVertexNormals()
   }
 
-  private writeSplat(p: number) {
+  private splatCursor = -1
+
+  /**
+   * Write surface cover. With a budget the vertex loop is consumed across
+   * frames (formation slices it like the height loop); without one it applies
+   * in a single synchronous pass.
+   */
+  writeSplat(p: number, budgetMs = 0) {
+    if (budgetMs <= 0) {
+      this.splatCursor = -1
+      this.splatRange(0, VERT_COUNT, p)
+      this.finishSplat(p)
+      return
+    }
+    if (this.splatCursor < 0) {
+      if (Math.abs(p - this.splatW) <= 0.05 && p < 1) return
+      this.splatCursor = 0
+    }
+    const deadline = performance.now() + budgetMs
+    const from = this.splatCursor
+    let i = from
+    while (i < VERT_COUNT) {
+      const end = Math.min(VERT_COUNT, i + 2048)
+      this.splatRange(i, end, p)
+      i = end
+      if ((i & 8191) === 0 && performance.now() > deadline) break
+    }
+    this.splatCursor = i >= VERT_COUNT ? -1 : i
+    if (this.splatCursor < 0) this.finishSplat(p)
+  }
+
+  private finishSplat(p: number) {
+    const splat = this.geometry.attributes.aSplat as THREE.BufferAttribute
+    const extra = this.geometry.attributes.aExtra as THREE.BufferAttribute
+    const shelter = this.geometry.getAttribute('aShelter') as THREE.BufferAttribute
+    splat.needsUpdate = true
+    extra.needsUpdate = true
+    shelter.needsUpdate = true
+    this.splatW = p
+    this.forestSurfaceTexture.clearUpdateRanges()
+    this.forestFullUpload = true
+    this.forestSurfaceTexture.needsUpdate = true
+  }
+
+  private splatRange(from: number, to: number, p: number) {
     if (this.uniforms.uSnowSettlement) this.uniforms.uSnowSettlement.value = this.snowProgress
     const splat = this.geometry.attributes.aSplat as THREE.BufferAttribute
     const extra = this.geometry.attributes.aExtra as THREE.BufferAttribute
@@ -827,7 +889,7 @@ export class Terrain {
     // Rock and ash change during growth; snow on newly disturbed ground is
     // withheld until formation has completed. Existing snow elsewhere stays.
     const w = smoothstep(0.16, 0.92, p)
-    for (let i = 0; i < VERT_COUNT; i++) {
+    for (let i = from; i < to; i++) {
       const distance = this.rockDistance[i]
       const influence = formationRockCover(1, this.volY[i], distance, this.rockBoundary[i], this.rockRefuge[i])
       const localW = w * influence
@@ -854,13 +916,6 @@ export class Terrain {
       this.forestSurfaceData[i * 4 + 1] = this.lavaRock[i] ? 0 : sArr[i * 4 + 3]
       this.forestSurfaceData[i * 4 + 2] = this.lavaRock[i] ? 0 : sArr[i * 4 + 2]
     }
-    splat.needsUpdate = true
-    extra.needsUpdate = true
-    shelter.needsUpdate = true
-    this.splatW = p
-    this.forestSurfaceTexture.clearUpdateRanges()
-    this.forestFullUpload = true
-    this.forestSurfaceTexture.needsUpdate = true
   }
 
   private uploadForestHeights() {
@@ -900,13 +955,63 @@ export class Terrain {
     }
   }
 
-  setProgress(p: number) {
+  private progTarget = 0
+  private progSlicing = false
+  private progCursor = 0
+
+  /**
+   * Advance the edifice. With sliceBudget > 0 the vertex work is spread across
+   * frames by stepProgress() so a single frame never eats the whole rebuild;
+   * with 0 it applies immediately (reset paths and tests).
+   */
+  setProgress(p: number, sliceBudget = 0) {
     if (!this.built) return
     this.progress = p
     if (this.uniforms.uFormation) this.uniforms.uFormation.value = clamp(p, 0, 1)
+    if (sliceBudget > 0) {
+      this.progTarget = p
+      if (!this.progSlicing) {
+        this.progSlicing = true
+        this.progCursor = 0
+      }
+      return
+    }
+    this.progSlicing = false
+    this.applyProgressNow(p)
+  }
+
+  /** Consume up to budgetMs of a pending sliced progress job. */
+  stepProgress(budgetMs: number) {
+    if (!this.progSlicing) return
+    const deadline = performance.now() + budgetMs
+    const list = this.edifice
+    const p = this.progTarget
     const pos = this.positions
     // Cooled-flow relief lifts the ground where lava has pooled, settling out as
     // the sequence completes so the finished edifice is exactly the surveyed form.
+    const relief = this.depositFade(p)
+    let i = this.progCursor
+    while (i < list.length) {
+      const idx = list[i]
+      const d = relief > 0.001 ? this.depositHeight(this.xs[idx], this.zs[idx]) * relief : 0
+      pos[idx * 3 + 1] = this.baseY[idx] + this.frameHeight(idx, p) + this.skirt[idx] + this.scarHeight(this.xs[idx], this.zs[idx]) + d
+      this.forestSurfaceData[idx * 4] = pos[idx * 3 + 1]
+      i++
+      if ((i & 1023) === 0 && performance.now() > deadline) break
+    }
+    this.progCursor = i
+    if (i >= list.length) {
+      this.progSlicing = false
+      this.uploadForestHeights()
+      this.geometry.attributes.position.needsUpdate = true
+      if (Math.abs(p - this.splatW) > 0.1 || p >= 1) this.writeSplat(p, 1)
+      this.normalTick++
+      if (this.normalTick % 480 === 0 || p >= 1) this.geometry.computeVertexNormals()
+    }
+  }
+
+  private applyProgressNow(p: number) {
+    const pos = this.positions
     const relief = this.depositFade(p)
     for (const i of this.edifice) {
       const d = relief > 0.001 ? this.depositHeight(this.xs[i], this.zs[i]) * relief : 0
@@ -915,9 +1020,9 @@ export class Terrain {
     }
     this.uploadForestHeights()
     this.geometry.attributes.position.needsUpdate = true
-    if (Math.abs(p - this.splatW) > 0.015 || p >= 1) this.writeSplat(p)
+    if (Math.abs(p - this.splatW) > 0.1 || p >= 1) this.writeSplat(p)
     this.normalTick++
-    if (this.normalTick % 6 === 0 || p >= 1) this.geometry.computeVertexNormals()
+    if (this.normalTick % 480 === 0 || p >= 1) this.geometry.computeVertexNormals()
   }
 
   /** Deposits relax into the surveyed shape over the last stretch of formation. */
@@ -1058,6 +1163,8 @@ export class Terrain {
   }
 
   get blastDamageValue() { return this.blastDamage }
+  /** Increments on every rebuild; lets cached precomputations detect staleness. */
+  get revision() { return this.revisionCount }
   get excavationRadius() {
     if (this.type.id === 'caldera') {
       const pit = calderaPit(this.type)
@@ -1075,6 +1182,12 @@ export class Terrain {
   setBlastDamage(amount: number, invalidateGrid = true) {
     this.blastDamage = clamp(amount, 0, 1)
     if (this.uniforms.uMouthCleared) this.uniforms.uMouthCleared.value = this.blastDamage
+    const field = this.blastField
+    if (field && field.revision === this.revisionCount &&
+      this.blastDamage >= field.base - 1e-9 && this.blastDamage <= field.target + 1e-9) {
+      this.applyBlastField(field, invalidateGrid)
+      return
+    }
     if (invalidateGrid && this.grid) {
       // The base survey has not changed: update only the scar contribution
       // instead of lazily rebaking 65,536 expensive analytic heights in FX.
@@ -1101,6 +1214,104 @@ export class Terrain {
     this.geometry.attributes.position.needsUpdate = true
     this.normalTick++
     if (this.normalTick % 2 === 0 || invalidateGrid) updateIndexedNormals(this.geometry)
+  }
+
+  /**
+   * Damage response ramp of scarHeight: every type factors the scar as
+   * spatial(x, z) * g(damage) with g linear up to a saturation knee
+   * (strato 0.20, caldera 0.40, everything else unbounded within 0..1).
+   */
+  private blastResponseG(d: number) {
+    if (this.type.id === 'strato') return clamp(d / 0.2, 0, 1)
+    if (this.type.id === 'caldera') return clamp(d / 0.4, 0, 1)
+    return d
+  }
+
+  /**
+   * Bake the blast-scar delta field for an upcoming eruption while the scene
+   * idles. Because scarHeight factors as spatial(x, z) * g(damage), every
+   * intermediate deformation of the opening salvo is the same fixed field
+   * scaled by one scalar; the explosion frames then only do multiply-adds
+   * instead of re-evaluating the scar analytic across the survey grid and
+   * the whole edifice. Idempotent per (revision, base, target).
+   */
+  prepareBlastField(target: number) {
+    if (!this.built || target <= this.blastDamage + 1e-6) {
+      this.blastField = null
+      return
+    }
+    if (this.blastField && this.blastField.revision === this.revisionCount &&
+      this.blastField.target === target && this.blastField.base === this.blastDamage) return
+    const step = GRID_EXTENT * 2 / (GRID_N - 1)
+    const extent = this.type.id === 'strato' || this.type.id === 'caldera' ? this.excavationRadius : GRID_EXTENT
+    const first = clamp(Math.floor((GRID_EXTENT - extent) / step), 0, GRID_N - 1)
+    const last = clamp(Math.ceil((GRID_EXTENT + extent) / step), 0, GRID_N - 1)
+    const gridDelta = new Float32Array(GRID_N * GRID_N)
+    for (let j = first; j <= last; j++) {
+      const z = -GRID_EXTENT + j * step
+      const row = j * GRID_N
+      for (let i = first; i <= last; i++) {
+        const x = -GRID_EXTENT + i * step
+        gridDelta[row + i] = this.scarHeight(x, z, target) - this.scarHeight(x, z, this.blastDamage)
+      }
+    }
+    const edificeDelta = new Float32Array(this.edifice.length)
+    const edificeY0 = new Float32Array(this.edifice.length)
+    for (let k = 0; k < this.edifice.length; k++) {
+      const i = this.edifice[k]
+      edificeY0[k] = this.positions[i * 3 + 1]
+      edificeDelta[k] = this.scarHeight(this.xs[i], this.zs[i], target) -
+        this.scarHeight(this.xs[i], this.zs[i], this.blastDamage)
+    }
+    this.blastField = {
+      revision: this.revisionCount, base: this.blastDamage, target,
+      gridDelta, edificeDelta, edificeY0, gridC: 0,
+    }
+  }
+
+  /** Scale the precomputed scar field to the current blast damage. Produces
+   * exactly the same survey grid, edifice heights and normals as driving
+   * setBlastDamage's general path frame by frame. */
+  private applyBlastField(field: BlastField, invalidateGrid: boolean) {
+    const gb = this.blastResponseG(field.base)
+    const gt = this.blastResponseG(field.target)
+    const c = gt > gb ? (this.blastResponseG(this.blastDamage) - gb) / (gt - gb) : 0
+    if (invalidateGrid && this.grid) {
+      const dc = c - field.gridC
+      field.gridC = c
+      if (dc !== 0) {
+        const step = GRID_EXTENT * 2 / (GRID_N - 1)
+        const extent = this.type.id === 'strato' || this.type.id === 'caldera' ? this.excavationRadius : GRID_EXTENT
+        const first = clamp(Math.floor((GRID_EXTENT - extent) / step), 0, GRID_N - 1)
+        const last = clamp(Math.ceil((GRID_EXTENT + extent) / step), 0, GRID_N - 1)
+        const g = this.grid
+        for (let j = first; j <= last; j++) {
+          const row = j * GRID_N
+          for (let i = first; i <= last; i++) g[row + i] += field.gridDelta[row + i] * dc
+        }
+      }
+      this.gridDamage = this.blastDamage
+    }
+    if (!this.built) return
+    const pos = this.positions
+    for (let k = 0; k < field.edificeY0.length; k++) {
+      const idx = this.edifice[k]
+      const y = field.edificeY0[k] + field.edificeDelta[k] * c
+      pos[idx * 3 + 1] = y
+      this.forestSurfaceData[idx * 4] = y
+    }
+    // The scar animation drives setBlastDamage per frame; a full forest-texture
+    // upload plus a normal rebake on each would be pure texture bandwidth for a
+    // slow 1.4 s ease. Refresh both on a third of the frames (always on the
+    // settling frame) — the deformation is invisible at this rate.
+    this.blastFlushTick++
+    const flush = invalidateGrid || this.blastFlushTick % 3 === 0
+    if (flush) {
+      this.uploadForestHeights()
+      this.geometry.attributes.position.needsUpdate = true
+    }
+    this.normalTick++
+    if (flush && (this.normalTick % 2 === 0 || invalidateGrid)) updateIndexedNormals(this.geometry)
   }
 
   analyticProgress(x: number, z: number) {
@@ -1369,7 +1580,7 @@ export class Terrain {
     const values = component < 0 ? this.positions : this.geometry.getAttribute('aSplat').array
     const stride = component < 0 ? 3 : 4
     const channel = component < 0 ? 1 : component
-    const value = (i: number) => component >= 0 && this.lavaRock?.[i] ? 0 : values[i * stride + channel]
+    const value = (i: number) => component === 3 && this.lavaRock?.[i] ? 0 : values[i * stride + channel]
     if (radius < 0.001) return value(0)
     const ring = Math.max(1, Math.min(RINGS, Math.ceil(terrainRingIndex(radius))))
     const angle = (Math.atan2(z, x) + Math.PI * 2) % (Math.PI * 2)

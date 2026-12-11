@@ -64,6 +64,7 @@ button:focus-visible, summary:focus-visible, select:focus-visible, input:focus-v
   background: #192223; border: 1px solid #5c6050; border-radius: 9px; box-shadow: 0 20px 50px #0006;
 }
 .view-popover h2 { margin: 0 0 20px; font-size: 15px; font-weight: 500; }
+.view-popover { max-height: calc(100vh - 110px); overflow-y: auto; }
 .view-popover fieldset { margin: 0 0 18px; padding: 0 0 14px; border: 0; border-bottom: 1px solid var(--ui-border); }
 .view-popover legend { margin-bottom: 8px; color: var(--ui-muted); font-size: 11px; }
 .check-control { display: flex; align-items: center; gap: 9px; margin: 10px 0; color: #c9cfc5; font-size: 12px; }

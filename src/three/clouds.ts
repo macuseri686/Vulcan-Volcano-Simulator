@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { clamp } from '../lib/noise'
 import type { AssetLibrary } from './textures'
+import type { WeatherKind } from '../sim/lighting'
 
 /**
  * A thin cirrus/cumulus deck on a camera-locked dome.
@@ -12,11 +13,13 @@ import type { AssetLibrary } from './textures'
  */
 export class CloudDeck {
   mesh: THREE.Mesh
+  layer: THREE.Mesh
   private uniforms: Record<string, THREE.IUniform>
 
   constructor(assets: AssetLibrary) {
     const geo = new THREE.SphereGeometry(1, 64, 24, 0, Math.PI * 2, 0, Math.PI * 0.58)
     this.uniforms = {
+      ...THREE.UniformsLib.fog,
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0.4, 0.6, 0.6) },
       uSunColor: { value: new THREE.Color(0xffe9cf) },
@@ -24,6 +27,9 @@ export class CloudDeck {
       uOpacity: { value: 0.96 },
       uCoverage: { value: 0.5 },
       uScale: { value: 1.05 },
+      uWeather: { value: 0 },
+      uStorm: { value: 0 },
+      uHorizonColor: { value: new THREE.Color(0xb3c3d0) },
       tCloud: { value: assets.cloudField },
     }
 
@@ -49,6 +55,8 @@ export class CloudDeck {
         uniform float uOpacity;
         uniform float uCoverage;
         uniform float uScale;
+        uniform float uWeather;
+        uniform vec3 uHorizonColor;
         uniform sampler2D tCloud;
         varying vec3 vDir;
 
@@ -56,7 +64,10 @@ export class CloudDeck {
           vec3 d = normalize(vDir);
           // Project the dome onto a flat cloud plane; the clamp keeps the
           // projection from exploding into streaks at the horizon.
-          float h = max(d.y, 0.055);
+          // Never extend a clamped planar projection below the horizon:
+          // that repeats one texture row into vertical "melted" streaks.
+          float horizonDetail = smoothstep(.04,.20,d.y);
+          float h = max(d.y, 0.12);
           vec2 p = d.xz / h * uScale;
           vec3 sunDir = normalize(uSunDir);
 
@@ -76,10 +87,12 @@ export class CloudDeck {
           // Erode margins with the finest layer so edges fray rather than
           // ending on a clean contour.
           dens -= (1.0 - a3) * 0.05;
+          dens = mix(.52,dens,horizonDetail);
 
           float cov = smoothstep(uCoverage - 0.03, uCoverage + 0.32, dens);
+          cov = mix(cov, .94 + cov * .06, uWeather);
           // horizonFade keeps the deck from piling up against the mountains
-          float fade = smoothstep(0.12, 0.38, d.y);
+          float fade = mix(smoothstep(0.12, 0.38, d.y), smoothstep(.015,.16,d.y),uWeather);
           float alpha = cov * fade * uOpacity;
           if (alpha < 0.004) discard;
 
@@ -94,6 +107,7 @@ export class CloudDeck {
           // Overhead cloud is closer and brighter; the horizon deck is hazed
           // by the atmosphere.
           col *= mix(0.78, 1.04, smoothstep(0.03, 0.55, d.y));
+          col = mix(uHorizonColor,col,horizonDetail);
 
           gl_FragColor = vec4(col, alpha);
         }
@@ -104,22 +118,98 @@ export class CloudDeck {
     this.mesh.scale.setScalar(68000)
     this.mesh.frustumCulled = false
     this.mesh.renderOrder = -9
+    this.layer = new THREE.Mesh(new THREE.PlaneGeometry(100000, 100000, 48, 48), new THREE.ShaderMaterial({
+      uniforms: this.uniforms, transparent: true, depthWrite: false,
+      side: THREE.DoubleSide, fog: true,
+      vertexShader: `
+        #include <fog_pars_vertex>
+        uniform sampler2D tCloud;
+        uniform float uTime;
+        varying vec3 vWorld;
+        void main() {
+          vec3 p=position;
+          vec2 uv=p.xy*.000035+vec2(uTime*.00015,uTime*.00006);
+          p.z+=(texture2D(tCloud,uv).a-.5)*650.;
+          vWorld=(modelMatrix*vec4(p,1.)).xyz;
+          vec4 mvPosition=modelViewMatrix*vec4(p,1.);
+          gl_Position=projectionMatrix*mvPosition;
+          #include <fog_vertex>
+        }
+      `,
+      fragmentShader: `
+        #include <fog_pars_fragment>
+        uniform sampler2D tCloud;
+        uniform float uTime,uWeather,uStorm;
+        uniform vec3 uSunColor,uShadow;
+        varying vec3 vWorld;
+        void main() {
+          vec2 uv=vWorld.xz*.000045+vec2(uTime*.00015,uTime*.00006);
+          float n=texture2D(tCloud,uv).a;
+          float fine=texture2D(tCloud,uv*3.7+vec2(.3,.7)).a;
+          float density=smoothstep(.22,.7,n*.75+fine*.25);
+          // Keep the survey readable from the high orbit camera while the
+          // underside still closes the sky for a ground-level observer.
+          float topView = smoothstep(0.,500.,cameraPosition.y-vWorld.y);
+          float alpha=(.16+density*.5)*uWeather*mix(1.,.32,topView);
+          float range = length(cameraPosition.xz-vWorld.xz);
+          float grazing = abs(normalize(cameraPosition-vWorld).y);
+          // Dissolve the finite bank before its square edge, and suppress
+          // stretched texture detail at grazing angles.
+          alpha *= (1.-smoothstep(18000.,38000.,range)) * smoothstep(.018,.11,grazing);
+          alpha *= 1.-smoothstep(37000.,48500.,max(abs(vWorld.x),abs(vWorld.z)));
+          if(alpha<.004)discard;
+          vec3 col=mix(uShadow,uSunColor,.12+fine*.28);
+          col*=mix(1.,.7,uStorm);
+          gl_FragColor=vec4(col,alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+          #include <fog_fragment>
+        }
+      `,
+    }))
+    this.layer.rotation.x = -Math.PI / 2
+    this.layer.renderOrder = -8
+    this.layer.visible = false
+    this.layer.frustumCulled = false
   }
 
   update(time: number, camera: THREE.Camera, sunDir: THREE.Vector3, sunColor: THREE.Color, dim: number) {
     this.uniforms.uTime.value = time
     this.uniforms.uSunDir.value.copy(sunDir)
     ;(this.uniforms.uSunColor.value as THREE.Color).copy(sunColor)
-    this.mesh.position.set(camera.position.x, 0, camera.position.z)
-    this.uniforms.uOpacity.value = 0.93 * (1 - dim * 0.45)
+    this.mesh.position.copy(camera.position)
+    this.uniforms.uOpacity.value = this.uniforms.uWeather.value > 0 ? 1 : 0.93 * (1 - dim * 0.45)
   }
 
   setCoverage(v: number) {
     this.uniforms.uCoverage.value = clamp(v, 0, 0.98)
   }
 
+  setHorizon(color: THREE.Color) {
+    this.uniforms.uHorizonColor.value.copy(color)
+  }
+
+  setWeather(kind: WeatherKind, platform: number) {
+    const cover = kind === 'storm' ? 1 : kind === 'snow' ? .88 : kind === 'fog' ? .45 : 0
+    this.uniforms.uWeather.value = cover
+    this.uniforms.uStorm.value = kind === 'storm' ? 1 : 0
+    this.layer.visible = kind === 'storm' || kind === 'snow'
+    this.layer.position.set(0, platform + (kind === 'snow' ? 3400 : 4200), 0)
+  }
+
+  setLighting(daylight: number, storm: number, flash: number, ambient?: THREE.Color, twilight = 0) {
+    const light = .015 + daylight * .85 + twilight * .135
+    ;(this.uniforms.uSunColor.value as THREE.Color).multiplyScalar(light * (1 - storm * .55)).addScalar(flash * 1.8)
+    const shadow = this.uniforms.uShadow.value as THREE.Color
+    if (ambient) shadow.copy(ambient)
+    else shadow.set(0x6d7280)
+    shadow.multiplyScalar(light * (1 - storm * .7))
+  }
+
   dispose() {
     this.mesh.geometry.dispose()
     ;(this.mesh.material as THREE.Material).dispose()
+    this.layer.geometry.dispose()
+    ;(this.layer.material as THREE.Material).dispose()
   }
 }

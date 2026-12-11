@@ -10,15 +10,21 @@ export class TerrainFragments {
   private preparation: ReturnType<typeof excavatedChunkSteps> | null = null
   private preparedTerrain: Terrain | null = null
   private preparedDamage = -1
+  private preparedRevision = -1
   private random = mulberry32(3019)
   private readonly material = new THREE.MeshStandardMaterial({ color: 0x554f49, roughness: 1 })
 
   constructor(private scene: THREE.Scene) {}
 
   prepare(terrain: Terrain, damage: number) {
+    // Idempotent per (terrain, revision, damage): the idle-phase prewarm and
+    // the eruption trigger can both call this without regenerating chunks.
+    if (this.preparedTerrain === terrain && this.preparedDamage === damage &&
+      this.preparedRevision === terrain.revision) return
     this.stop()
     this.preparedTerrain = terrain
     this.preparedDamage = damage
+    this.preparedRevision = terrain.revision
     this.random = mulberry32(3019)
     const radius = terrain.excavationRadius
     this.preparation = excavatedChunkSteps(
@@ -39,6 +45,8 @@ export class TerrainFragments {
         const random = this.random
         const mesh = new THREE.Mesh(geometry, this.material)
         mesh.visible = false
+        mesh.castShadow = true
+        mesh.receiveShadow = true
         mesh.position.copy(centre)
         // Start unrotated: top faces initially fit the missing terrain exactly.
         const fan = Math.atan2(centre.z, centre.x) + (random() - 0.5) * 0.35
@@ -80,6 +88,7 @@ export class TerrainFragments {
     this.preparation = null
     this.preparedTerrain = null
     this.preparedDamage = -1
+    this.preparedRevision = -1
     for (const { mesh } of this.pieces) {
       this.scene.remove(mesh)
       mesh.geometry.dispose()

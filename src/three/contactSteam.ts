@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import type { AssetLibrary } from './textures'
+import type { SmokeLighting } from './smokeLighting'
 
 export interface SteamContact {
   x: number
@@ -15,11 +16,13 @@ export class ContactSteam {
   private triggers: number[] = []
   private readonly uniforms: Record<string, THREE.IUniform>
   private readonly material: THREE.ShaderMaterial
+  private lighting: SmokeLighting | null = null
 
   constructor(private group: THREE.Group, assets: AssetLibrary) {
     this.uniforms = {
       ...THREE.UniformsLib.fog,
       uTime: { value: 0 }, uReveal: { value: 0 }, uHeat: { value: 0 },
+      uDaylight: { value: 1 },
       uScale: { value: 1200 }, tPuff: { value: assets.puff },
     }
     this.material = new THREE.ShaderMaterial({
@@ -48,17 +51,26 @@ export class ContactSteam {
       fragmentShader: `
         #include <fog_pars_fragment>
         uniform sampler2D tPuff;
+        uniform float uDaylight;
         varying float vAlpha;
         void main() {
           vec4 puff = texture2D(tPuff, gl_PointCoord);
           float alpha = puff.a * vAlpha;
           if (alpha < 0.003) discard;
           gl_FragColor = vec4(vec3(0.76, 0.8, 0.82) * (0.65 + puff.r * 0.45), alpha);
+          gl_FragColor.rgb *= uDaylight;
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
           #include <fog_fragment>
         }`,
     })
+  }
+
+  setDaylight(value: number) { this.uniforms.uDaylight.value = this.lighting ? 1 : value }
+
+  setLighting(lighting: SmokeLighting) {
+    this.lighting = lighting
+    if (this.points) lighting.attach(this.points)
   }
 
   build(contacts: readonly SteamContact[]) {
@@ -83,6 +95,7 @@ export class ContactSteam {
     this.points.frustumCulled = false
     this.points.renderOrder = 2
     this.group.add(this.points)
+    this.lighting?.attach(this.points)
   }
 
   update(time: number, reveal: number, heat: number, scale: number) {

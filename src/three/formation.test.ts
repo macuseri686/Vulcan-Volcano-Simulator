@@ -44,6 +44,9 @@ describe('formation renderer', () => {
     } }
     const { mesh } = system.makePool(lavaEpisodes('strato')[0])
     const fragment = mesh.material.fragmentShader
+    expect(mesh.material.uniforms.uRadiance.value).toBe(1)
+    expect(mesh.material.uniforms.uDaylight.value).toBe(1)
+    expect(mesh.material.uniforms.uTemperature.value).toBe(1140)
     expect(fragment).toContain('vec3 n = vec3(0.0, 1.0, 0.0);')
     expect(fragment).not.toContain('if (uLake > 0.5) {')
     expect(fragment.indexOf('float support=')).toBeGreaterThan(fragment.indexOf('fwidth(veinField)'))

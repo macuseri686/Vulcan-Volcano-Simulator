@@ -6,6 +6,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js'
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { GLSL_NOISE } from '../lib/noise'
+import { AtmospherePass } from './atmosphere'
 
 const GradeShader = {
   uniforms: {
@@ -77,15 +78,22 @@ export class PostFX {
   bloom: UnrealBloomPass
   smaa: SMAAPass
   grade: ShaderPass
+  atmosphere: AtmospherePass
   enabled = true
 
   constructor(
     private renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
-    camera: THREE.Camera,
+    private camera: THREE.Camera,
   ) {
-    this.composer = new EffectComposer(renderer)
+    const target = new THREE.WebGLRenderTarget(1280, 720, {
+      type: THREE.HalfFloatType, depthBuffer: true,
+      depthTexture: new THREE.DepthTexture(1280, 720, THREE.UnsignedIntType),
+    })
+    this.composer = new EffectComposer(renderer, target)
     this.composer.addPass(new RenderPass(scene, camera))
+    this.atmosphere = new AtmospherePass()
+    this.composer.addPass(this.atmosphere)
 
     // UnrealBloomPass multiplies strength by 3 internally, so keep this small:
     // only lava, the sun disc and lightning should bleed.
@@ -103,6 +111,7 @@ export class PostFX {
   setSize(w: number, h: number) {
     this.composer.setSize(w, h)
     const dpr = this.renderer.getPixelRatio()
+    this.atmosphere.uniforms.uResolution.value.set(w * dpr, h * dpr)
     ;(this.grade.uniforms.uResolution.value as THREE.Vector2).set(
       Math.max(1, w * dpr),
       Math.max(1, h * dpr),
@@ -115,6 +124,7 @@ export class PostFX {
 
   setTime(t: number) {
     this.grade.uniforms.uTime.value = t
+    this.atmosphere.uniforms.uTime.value = t
   }
 
   setHeat(v: number, ventUV: THREE.Vector2) {
@@ -127,6 +137,12 @@ export class PostFX {
   }
 
   render(dt: number) {
+    const u = this.atmosphere.uniforms
+    u.tDepth.value = this.composer.readBuffer.depthTexture
+    u.uInverseProjection.value.copy(this.camera.projectionMatrixInverse)
+    u.uProjection.value.copy(this.camera.projectionMatrix)
+    u.uCameraWorld.value.copy(this.camera.matrixWorld)
+    u.uCamera.value.copy(this.camera.position)
     this.composer.render(dt)
   }
 
@@ -134,9 +150,11 @@ export class PostFX {
     this.smaa.enabled = q !== 'balanced'
     this.bloom.enabled = true
     this.bloom.strength = q === 'balanced' ? 0.18 : q === 'high' ? 0.21 : 0.24
+    this.atmosphere.uniforms.uSteps.value = q === 'balanced' ? 6 : q === 'high' ? 10 : 16
   }
 
   dispose() {
+    for (const pass of this.composer.passes) pass.dispose()
     this.composer.dispose()
   }
 }

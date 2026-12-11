@@ -19,6 +19,20 @@ Vulcan doubles as a capability demo. The station — scene, UI, tests and docs �
 - **Full hazard suite** — crater excavation, lava flows and lakes, ash plumes, fountains, ballistic ejecta, pyroclastic density currents, lightning, ash fall, contact steam and drainage-routed lahars.
 - **A paper field report** — the eruption files a derived observation record with VEI, plume height, mass rate, lava volume, runout and a hazard assessment.
 - **Cinematic instruments** — brass-and-bakelite console, perspective lever, analogue gauges, auto-orbit, free camera, adaptive resolution and synthesized eruption audio.
+- **Day, night and weather** — 24-hour sun/moon lighting, photographic HDR sky/probe blending, temperature-driven lava bounce lights, rolling volumetric fog, snowstorms and thunderstorms with rain and visible cloud-to-ground lightning.
+
+## Rendering controls and limits
+
+Open **View** to change the time (00:00–23:54), weather, atmosphere density and tint at any point, including during formation and eruptions. Use free camera for close-ground inspection; movement slows near the ground.
+
+Glacial Highlands starts with snowfall; Mountain Arc (the Nisqually Valley/Mount Rainier terrain window in rainy western Washington) starts with thunderstorms. Changing sites restores that site's weather preset; View can override it. Precipitation falls through world-space volumes, is occluded by live terrain, and shrinks with distance. Storms also close the sky, suppress sunlight and add world-fixed cloud banks and distant precipitation curtains.
+
+Weather audio adds stereo rain and surface patter, distance-delayed rolling thunder synchronized to lightning, and gusting blizzard wind. It shares the **Sound** toggle and browser audio unlock, fades with weather changes, and stops when muted or the tab is hidden. These weather sounds are synthesized locally; no additional recordings are downloaded.
+
+- HDR effects run in a half-float linear buffer before tone mapping: depth-aware volumetric haze with sun-shadow-map sampling, screen-space contact shadows, occluded solar shafts/flares and heat shimmer following hot lava routes.
+- Sun and moon use filtered dynamic shadow maps. Terrain, trees, rock ejecta, molten clots and local ground relief cast shadows. Tiny sprite particles do not cast individual shadows; lava illumination uses bounded point-light approximations, not emissive global illumination.
+- Cinematic/High add a camera-local displaced rock mesh (6,240 vertices), rebuilt against the live surface. Density concentrates near the camera and increases around sampled curvature. It fades out over vegetation/snow and at orbit altitude; Balanced disables it.
+- **WebGL2 limitations:** no hardware tessellation/control/evaluation shaders or hardware ray tracing. The local refinement and depth-buffer contact rays are compatible alternatives, not those features. Detail relief is procedural and visual, not part of the physical flow-routing field. Weather is an illustrative effect, not a meteorological simulation; shimmer uses temperature-weighted flow proxies rather than a fluid simulation of hot air.
 
 ## Screenshots
 
@@ -100,7 +114,7 @@ Land-cover attribution: © ESA WorldCover project / Contains modified Copernicus
 
 The camera-local forest uses CC0 [Tevy](https://tevy.dev/models) Norway spruce, Scots pine, umbrella acacia and sugar maple models with their authored LODs. Tree placement and stand density are illustrative approximations. Forest-floor albedo is [Forest Ground 01](https://polyhaven.com/a/forrest_ground_01) from Poly Haven, CC0.
 
-Audio: Digifish / DaveInCamas (CC BY 3.0, modified); Morgan Purkis and Joth (CC0). Full sources, changes and licenses are listed in `public/assets/audio/CREDITS.md`.
+Audio: existing field recordings — heavy rain and gusting blizzard wind by TRP (CC0), thunder by SholeColtis and Emulius (CC0), cold wind by craigsmith, sustained Mount Yasur tremor by felix.blume, pyroclastic-flow roar by newlocknew and volcano ambience by morganpurkis (CC0 / CC BY 3.0) — plus the Mount St. Helens blast by Digifish / DaveInCamas (CC BY 3.0, modified) and Joth's explosion (CC0). Full sources, changes and licenses are listed in `public/assets/audio/CREDITS.md`.
 
 Formation is informed by USGS descriptions of [composite volcanoes and calderas](https://pubs.usgs.gov/gip/volc/types.html) and the [East African Rift](https://www.usgs.gov/publications/seismicity-earth-1900-2013-east-african-rift). Terrain fragments, fluid effects and vegetation are visual approximations, not a predictive model.
 

@@ -566,6 +566,7 @@ export interface EnvironmentDef {
   sunElevation: number
   sunAzimuth: number
   hour: number
+  weather?: import('./lighting').WeatherKind
 }
 
 export const ENVIRONMENTS: EnvironmentDef[] = [
@@ -594,6 +595,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
   },
   {
     id: 'mountain',
+    weather: 'storm',
     numeral: '02',
     name: 'Mountain Arc',
     subtitle: 'Continental arc · alpine',
@@ -686,6 +688,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
   },
   {
     id: 'glacier',
+    weather: 'snow',
     numeral: '06',
     name: 'Glacial Highlands',
     subtitle: 'Ice cap · jökulhlaup',

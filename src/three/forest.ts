@@ -153,7 +153,7 @@ export class Forest {
           .replace('#include <normal_fragment_begin>', '#include <normal_fragment_begin>\nnormal = normalize(vTerrainNormal);')
           .replace('#include <alphatest_fragment>', `#include <alphatest_fragment>
             float threshold = fract(sin(dot(vStandOrigin.xz, vec2(12.9898, 78.233))) * 43758.5453);
-            if (threshold > smoothstep(250.0, 450.0, distance(cameraPosition, vStandOrigin))) discard;`)
+            if (threshold > smoothstep(100.0, 200.0, distance(cameraPosition, vStandOrigin))) discard;`)
       }
       // Templates only supply geometry/material; chunks allocate their exact
       // instance counts, so there is no species-wide truncation or huge reserve.
@@ -336,11 +336,11 @@ export class Forest {
       return
     }
     const step = 12
-    const range = 360
+    const range = 160
     const cx = Math.round(p.x / step), cz = Math.round(p.z / step)
     const conifer = this.env.id === 'mountain' || this.env.id === 'glacier'
     const observed = hasLandCover(this.env.id)
-    for (let iz = cz - 30; iz <= cz + 30; iz++) for (let ix = cx - 30; ix <= cx + 30; ix++) {
+    for (let iz = cz - 14; iz <= cz + 14; iz++) for (let ix = cx - 14; ix <= cx + 14; ix++) {
       // Stable position and species per grid square, independent of camera motion.
       const hash = (n: number) => { const v = Math.sin(n * 127.1 + ix * 311.7 + iz * 74.7) * 43758.5453; return v - Math.floor(v) }
       const x = (ix + hash(1) - 0.5) * step
@@ -348,7 +348,7 @@ export class Forest {
       const horizontal = Math.hypot(x - p.x, z - p.z)
       if (horizontal > range) continue
       // Thin the outer fringe gradually instead of revealing a hard circle.
-      if (horizontal > 280 && hash(7) > (range - horizontal) / 80) continue
+      if (horizontal > 80 && hash(7) > (range - horizontal) / 80) continue
       const cover = landCoverAt(this.env.id, x, z)
       if (observed ? cover !== 10 && cover !== 95 : hash(3) > this.env.veg) continue
       const y = this.terrain.renderedHeight(x, z)

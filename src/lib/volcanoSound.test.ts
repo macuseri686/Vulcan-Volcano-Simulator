@@ -11,10 +11,17 @@ export const soundingState = (patch: Partial<VolcanoSoundState> = {}): VolcanoSo
 describe('physical volcano sound profiles', () => {
   it('gently bubbles and rumbles during chamber formation, without an eruption jet', () => {
     const mix = volcanoMix(soundingState({ phase: 'forming', progress: 0.5, lava: 0, intensity: 0 }))
-    expect(mix.levels.rumble).toBeGreaterThan(0.05)
-    expect(mix.levels.rumble).toBeLessThan(0.25)
+    expect(mix.levels.rumble).toBeGreaterThan(0.25)
+    expect(mix.levels.rumble).toBeLessThan(0.9)
     expect(mix.levels.lava).toBeGreaterThan(0.02)
     expect(mix.levels.jet).toBe(0)
+    // Ash cloud and smoke plumes are audible during the build...
+    expect(mix.levels.steam).toBeGreaterThan(0.05)
+    expect(mix.levels.grit).toBeGreaterThan(0.02)
+    // ...and silent when no smoke is on screen.
+    const clear = volcanoMix(soundingState({ phase: 'forming', progress: 0.5, lava: 0, intensity: 0, steam: 0 }))
+    expect(clear.levels.steam).toBe(0)
+    expect(clear.levels.grit).toBe(0)
     expect(volcanoMix(soundingState({ phase: 'forming', progress: 1 })).levels.rumble).toBe(0)
   })
   it('gives a shield a clearly audible gas breakout and ash-independent sustained roar', () => {

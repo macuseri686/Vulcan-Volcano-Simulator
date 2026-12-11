@@ -1,0 +1,159 @@
+import * as THREE from 'three'
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
+
+/** Depth-aware HDR effects. All radiance is composed before OutputPass. */
+export class AtmospherePass extends ShaderPass {
+  constructor() {
+    super({
+      uniforms: {
+        tDiffuse: { value: null }, tDepth: { value: null },
+        tSunShadow: { value: null }, uShadowMatrix: { value: new THREE.Matrix4() },
+        uShadowReady: { value: 0 },
+        uProjection: { value: new THREE.Matrix4() },
+        uSunView: { value: new THREE.Vector3() },
+        uInverseProjection: { value: new THREE.Matrix4() },
+        uCameraWorld: { value: new THREE.Matrix4() },
+        uCamera: { value: new THREE.Vector3() },
+        uSun: { value: new THREE.Vector3(.5, .8, 0) },
+        uSunColor: { value: new THREE.Color() },
+        uSunDirection: { value: new THREE.Vector3(0, 1, 0) },
+        uSunPower: { value: 1 },
+        uFogColor: { value: new THREE.Color() },
+        uDensity: { value: 0 }, uLayer: { value: 1500 },
+        uWeather: { value: 0 }, uCloudBase: { value: 5000 },
+        uTime: { value: 0 }, uDay: { value: 1 },
+        uSteps: { value: 12 }, uHeatCount: { value: 0 },
+        uHeat: { value: Array.from({ length: 12 }, () => new THREE.Vector4()) },
+        uHeatDepth: { value: new Float32Array(12) },
+        uResolution: { value: new THREE.Vector2(1280, 720) },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }
+      `,
+      fragmentShader: `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D tDiffuse, tDepth;
+        uniform highp sampler2DShadow tSunShadow;
+        uniform mat4 uShadowMatrix, uProjection;
+        uniform float uShadowReady;
+        uniform vec3 uSunView;
+        uniform mat4 uInverseProjection, uCameraWorld;
+        uniform vec3 uCamera, uSun, uSunColor, uFogColor;
+        uniform vec3 uSunDirection;
+        uniform float uSunPower;
+        uniform float uDensity, uLayer, uTime, uDay;
+        uniform float uWeather,uCloudBase;
+        uniform int uSteps, uHeatCount;
+        uniform vec4 uHeat[12];
+        uniform float uHeatDepth[12];
+        uniform vec2 uResolution;
+        float hash(vec3 p) { return fract(sin(dot(p, vec3(12.9898,78.233,37.719))) * 43758.5453); }
+        float noise(vec3 p) {
+          vec3 i = floor(p), f = fract(p); f = f*f*(3.-2.*f);
+          return mix(mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
+            mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z);
+        }
+        vec3 viewAt(vec2 uv, float depth) {
+          vec4 p = uInverseProjection * vec4(uv*2.-1., depth*2.-1., 1.);
+          return p.xyz / p.w;
+        }
+        void main() {
+          float depth = texture2D(tDepth, vUv).r;
+          vec3 view = viewAt(vUv, depth);
+          float distanceToSurface = length(view);
+          vec3 direction = normalize((uCameraWorld * vec4(view, 0.)).xyz);
+          float lengthOfRay = min(distanceToSurface, 30000.);
+          float stepSize = lengthOfRay / float(uSteps);
+          float transmittance = 1.;
+          vec3 scatter = vec3(0.);
+          float jitter = hash(vec3(gl_FragCoord.xy, 0.));
+          float forwardScatter = .22 + pow(max(0.,dot(direction,uSunDirection)),8.)*.75;
+          vec3 solarScatter = uSunColor*uSunPower*forwardScatter;
+          for (int i = 0; i < 16; i++) {
+            if (i >= uSteps) break;
+            vec3 p = uCamera + direction * ((float(i)+jitter)*stepSize);
+            float n = noise(p*.00065 + vec3(uTime*.006, 0., uTime*.002));
+            float layer = exp(-abs(p.y - uLayer) / 750.);
+            float d = uDensity * layer * smoothstep(.25,.8,n);
+            if (uWeather > .5) {
+              // Kilometre-scale precipitation curtains occupy world columns,
+              // not screen pixels. Nearby ridges occlude them through depth.
+              vec3 column = vec3(p.x*.00035-uTime*.002, 3.17, p.z*.00035-uTime*.0008);
+              float bands = smoothstep(.32,.72,noise(column));
+              float belowCloud = 1.-smoothstep(uCloudBase,uCloudBase+1000.,p.y);
+              float falling = bands * belowCloud * .000045;
+              // pow() with a negative base is undefined in GLSL and yields NaN,
+              // which propagates through transmittance into black pixels.
+              float dy = (p.y-uCloudBase)/850.;
+              float cloud = exp(-dy*dy) * smoothstep(.25,.75,n) * .0003;
+              d += (falling+cloud) * min(1.,uDensity/.000025);
+            }
+            float opacity = 1. - exp(-d*stepSize);
+            vec4 shadowCoord = uShadowMatrix * vec4(p,1.);
+            vec3 sc = shadowCoord.xyz / shadowCoord.w;
+            float lit = 1.;
+            if (uShadowReady > .5 && sc.x > 0. && sc.x < 1. && sc.y > 0. && sc.y < 1. && sc.z < 1. && sc.z > 0.)
+              lit = texture(tSunShadow, vec3(sc.xy, sc.z - .0003));
+            // In-scatter must include the scene fog colour: transmittance
+            // already darkens the background, so dropping uFogColor here
+            // turns dense weather (storms, snow) into black. Solar forward
+            // scattering is added on top, modulated by shadowing.
+            scatter += transmittance * opacity * ((uFogColor * .65 + solarScatter) * lit);
+            transmittance *= 1.-opacity;
+          }
+          vec2 uv = vUv;
+          float heatMask = 0.;
+          for (int i = 0; i < 12; i++) {
+            if (i >= uHeatCount) break;
+            vec4 h = uHeat[i];
+            vec2 q = uv - h.xy - vec2(sin(uTime*.2)*h.z*.12, h.z*.45);
+            q.x *= uResolution.x/uResolution.y;
+            q.y *= .65;
+            float mask = (1.-smoothstep(h.z*.1,h.z,length(q))) * h.w;
+            mask *= step(uHeatDepth[i] - 180., -view.z);
+            heatMask = max(heatMask,mask);
+          }
+          float shimmer = noise(vec3(uv*vec2(140.,55.),uTime*2.))-.5;
+          uv += vec2(shimmer*.0007, sin(uv.x*170.+uTime*8.)*.0012)*heatMask;
+          vec3 col = texture2D(tDiffuse,clamp(uv,.001,.999)).rgb;
+          // Short screen-space shadow rays sharpen block contacts. Offscreen
+          // occluders still use the sun shadow map; this is not hardware RT.
+          float contact = 1.;
+          if (depth < .99999 && -view.z < 3000. && uDay > .05) {
+            for (int i = 1; i <= 6; i++) {
+              vec3 q = view + uSunView * (float(i*i)*.7) + vec3(0.,.3,0.);
+              vec4 clip = uProjection * vec4(q,1.);
+              vec2 tap = clip.xy / clip.w * .5 + .5;
+              if (tap.x < 0. || tap.x > 1. || tap.y < 0. || tap.y > 1.) break;
+              float surface = viewAt(tap,texture2D(tDepth,tap).r).z;
+              float deltaZ = surface-q.z;
+              if (deltaZ > .65 && deltaZ < 15.) contact = .72;
+            }
+          }
+          col *= mix(1.,contact,uDay);
+          // Screen-space occlusion towards the solar disc: mountains/clouds
+          // interrupt the shafts rather than drawing an unoccluded halo.
+          vec2 delta = uSun.xy-vUv;
+          float visibility = 0.;
+          for (int i = 1; i <= 8; i++) {
+            vec2 tap = vUv + delta * float(i)/8.;
+            float inside = step(0.,tap.x)*step(tap.x,1.)*step(0.,tap.y)*step(tap.y,1.);
+            visibility += step(.9999,texture2D(tDepth,clamp(tap,.001,.999)).r)*inside;
+          }
+          float facing = max(0., 1.-length(delta)*.65);
+          float shafts = visibility/8. * pow(facing,6.) * uSun.z * uSunPower;
+          col = col*transmittance + scatter;
+          col += uSunColor * shafts * .035;
+          float flare = exp(-length(delta)*100.)*.06;
+          vec2 ghost = vUv - (.5 + (.5-uSun.xy)*.4);
+          float gr = (length(ghost)-.09)*90.;
+          flare += exp(-gr*gr)*.008;
+          col += uSunColor * flare * shafts;
+          gl_FragColor = vec4(col,1.);
+        }
+      `,
+    })
+  }
+}

@@ -38,7 +38,9 @@ export class Tsunami {
           float a = aWaveParam.x, t = aWaveParam.y;
           float width = 250.0 + uWave.z * 0.018;
           float radius = max(0.0, uWave.z + (t - 0.55) * width * 2.0);
-          float peak = exp(-pow((t - 0.62) / 0.16, 2.0));
+          // Square instead of pow(): a negative base is undefined in GLSL.
+          float peakArg = (t - 0.62) / 0.16;
+          float peak = exp(-peakArg * peakArg);
           float uneven = 0.88 + 0.12 * sin(a * 11.0 + uTime * 0.5);
           float height = peak * uWave.w * 95.0 * uneven;
           vec3 p = vec3(uWave.x + cos(a) * radius, height + 0.8, uWave.y + sin(a) * radius);

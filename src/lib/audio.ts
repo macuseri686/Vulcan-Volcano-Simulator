@@ -2,10 +2,15 @@
 import { EruptionAudioEngine } from './eruptionAudio'
 import { loadVolcanoRecordings } from './volcanoRecordings'
 import type { VolcanoSoundState } from './volcanoSound'
+import { WeatherAudioEngine, type WeatherSoundState, type ThunderSound } from './weatherAudio'
+import { loadWeatherRecordings } from './weatherRecordings'
+
 
 let ctx: AudioContext | null = null
 let master: GainNode | null = null
 let engine: EruptionAudioEngine | null = null
+let weatherEngine: WeatherAudioEngine | null = null
+let latestWeather: WeatherSoundState | null = null
 let enabled = false
 let noiseBuffer: AudioBuffer | null = null
 let latest: VolcanoSoundState | null = null
@@ -27,6 +32,7 @@ function visibilityChanged() {
   if (!ctx || !master) return
   if (document.hidden) {
     engine?.reset()
+    weatherEngine?.reset()
     master.gain.setTargetAtTime(0, ctx.currentTime, 0.025)
     window.clearTimeout(suspendTimer)
     suspendTimer = window.setTimeout(() => { if (ctx?.state === 'running') void ctx.suspend() }, 120)
@@ -60,18 +66,24 @@ export async function enableAudio(): Promise<boolean> {
       limiter.oversample = '2x'
       master.connect(highpass).connect(compressor).connect(limiter).connect(ctx.destination)
       engine = new EruptionAudioEngine(ctx, master)
+      weatherEngine = new WeatherAudioEngine(ctx, master)
+      const currentWeather = weatherEngine
+      void loadWeatherRecordings(ctx).then(recordings => {
+        if (weatherEngine === currentWeather) currentWeather.setRecordings(recordings)
+      }).catch(error => console.warn('[weather audio] Recordings unavailable', error))
       const currentEngine = engine
       // Fetch/decode once after opt-in, never from the render loop. No delayed
       // blast replay if loading finishes after the visual opening.
       void loadVolcanoRecordings(ctx).then(recordings => {
-        if (engine === currentEngine) currentEngine.setRecordings(recordings)
+        if (engine === currentEngine) engine.setRecordings(recordings)
       }).catch(() => {})
       document.addEventListener('visibilitychange', visibilityChanged)
     }
     if (ctx.state === 'suspended') await ctx.resume()
     setAudioEnabled(true)
     return true
-  } catch {
+  } catch (error) {
+    console.warn('[audio] Could not unlock Web Audio', error)
     disposeAudio()
     return false
   }
@@ -90,8 +102,10 @@ export function setAudioEnabled(on: boolean) {
   if (audible) {
     if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
     if (latest) engine?.update(latest)
+    if (latestWeather) weatherEngine?.update(latestWeather)
   } else {
     engine?.reset()
+    weatherEngine?.reset()
     suspendTimer = window.setTimeout(() => {
       if (ctx?.state === 'running' && (!enabled || document.hidden)) void ctx.suspend()
     }, 300)
@@ -113,6 +127,16 @@ export function openingBlast(state: VolcanoSoundState, weight = 1) {
   if (audioReady()) engine?.blast(state, weight)
 }
 
+export function updateWeatherAudio(state: WeatherSoundState) {
+  latestWeather = state
+  if (audioReady()) weatherEngine?.update(state)
+}
+
+export function weatherThunder(event: ThunderSound) {
+  // A lightning strike missed while muted/hidden is never replayed on resume.
+  if (audioReady()) weatherEngine?.thunder(event)
+}
+
 export function resetVolcanoAudio() {
   latest = null
   engine?.reset()
@@ -123,6 +147,9 @@ export function disposeAudio() {
   if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visibilityChanged)
   engine?.dispose()
   engine = null
+  weatherEngine?.dispose()
+  weatherEngine = null
+  latestWeather = null
   master?.disconnect()
   master = null
   if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {})

@@ -107,11 +107,12 @@ export function volcanoMix(state: VolcanoSoundState) {
   if (state.phase === 'forming') {
     const growth = smoothstep(0, 0.3, state.progress)
     const fade = 1 - smoothstep(0.92, 1, state.progress)
-    levels.rumble = (0.14 + growth * 0.16) * fade
-    levels.grit = 0.025 * growth * fade
+    levels.rumble = (0.6 + growth * 0.5) * fade
+    levels.grit = (0.06 + growth * 0.10) * fade * clamp(state.steam * 2, 0, 1)
+    // Ash cloud and smoke plumes hiss and rustle while the edifice grows.
+    levels.steam = (0.55 + growth * 0.35) * fade * clamp(state.steam * 2, 0, 1)
     // Magma in the growing chamber bubbles before any surface stream exists.
     levels.lava = (0.12 + growth * 0.22) * fade
-    levels.steam = state.steam * 0.06
   } else {
     levels.rumble = strength * (state.kind === 'shield' ? 0.85 : 0.5 + state.ash * 0.5) * pulse
     levels.jet = strength * pulse * (0.55 + clamp(state.pressure / 250, 0, 1) * 0.45)

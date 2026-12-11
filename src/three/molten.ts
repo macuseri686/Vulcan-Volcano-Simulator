@@ -17,7 +17,7 @@ export function moltenMaterial() {
         float skin = vfbm(vClot.xy * 5.1 + vClot.z * 2.3);
         float fracture = 1.0 - smoothstep(0.015, 0.08, abs(skin - 0.47));
         float melt = smoothstep(0.44, 0.65, skin) * 0.55 + fracture;
-        totalEmissiveRadiance = diffuseColor.rgb * (0.35 + melt * 5.0);
+        totalEmissiveRadiance = diffuseColor.rgb * (0.28 + melt * 8.0);
         diffuseColor.rgb *= 0.10 + skin * 0.22;
       `)
   }

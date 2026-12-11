@@ -10,6 +10,7 @@ import {
   type VolcanoKind,
 } from './data'
 import { computeDerived, type Derived } from './physics'
+import { solarLighting, type WeatherKind } from './lighting'
 
 export type Phase = 'idle' | 'forming' | 'armed' | 'erupting' | 'aftermath'
 export type Quality = 'cinematic' | 'high' | 'balanced'
@@ -46,6 +47,7 @@ export interface SceneBridge {
   setEnvironment(env: EnvironmentDef): void
   updateParams(params: Params): void
   setHour(hour: number): void
+  setAtmosphere(weather: WeatherKind, density: number, color: string): void
   setQuality(q: Quality): void
   setAdaptiveResolution(enabled: boolean): void
   setAutoOrbit(on: boolean): void
@@ -78,6 +80,9 @@ export const state = reactive({
   derived: computeDerived(initialType, initialParams, initialEnv) as Derived,
   phase: 'idle' as Phase,
   hour: initialEnv.hour,
+  weather: (initialEnv.weather ?? 'clear') as WeatherKind,
+  fogDensity: 1,
+  fogColor: '#b3c3d0',
   autoOrbit: true,
   roam: false,
   sound: true,
@@ -108,6 +113,13 @@ function recompute() {
   state.derived = computeDerived(typeNow(), state.params, envNow())
 }
 
+function siteAtmosphere(env: EnvironmentDef) {
+  state.weather = env.weather ?? 'clear'
+  state.fogDensity = 1
+  state.fogColor = env.fogColor
+  bridge?.setAtmosphere(state.weather, state.fogDensity, state.fogColor)
+}
+
 export const actions = {
   boot() {
     state.booted = true
@@ -136,6 +148,8 @@ export const actions = {
       bridge?.setHour(site.hour)
     }
     bridge?.setScene(kind, ENV_BY_ID[state.envId], state.params)
+    if (moved) siteAtmosphere(site)
+    else bridge?.setAtmosphere(state.weather, state.fogDensity, state.fogColor)
     pushLog(`Specimen ${t.numeral} loaded — ${t.name}.`, 'ok')
     if (moved) pushLog(`Site survey matched to specimen — ${site.name}.`, 'ok')
     pushLog(t.summary, 'normal')
@@ -151,6 +165,7 @@ export const actions = {
     recompute()
     bridge?.setHour(env.hour)
     bridge?.setScene(state.typeId, env, state.params)
+    siteAtmosphere(env)
     pushLog(`Site survey changed to ${env.name}.`, 'ok')
     pushLog(env.note, 'normal')
   },
@@ -189,8 +204,16 @@ export const actions = {
   },
 
   setHour(hour: number) {
-    state.hour = hour
-    bridge?.setHour(hour)
+    state.hour = solarLighting(hour).hour
+    bridge?.setHour(state.hour)
+  },
+
+  setAtmosphere(weather: WeatherKind, density: number, color: string) {
+    if (!['clear', 'fog', 'snow', 'storm'].includes(weather)) return
+    state.weather = weather
+    state.fogDensity = Number.isFinite(density) ? Math.max(0, Math.min(3, density)) : 1
+    state.fogColor = /^#[0-9a-f]{6}$/i.test(color) ? color : '#b3c3d0'
+    bridge?.setAtmosphere(state.weather, state.fogDensity, state.fogColor)
   },
 
   setAutoOrbit(on: boolean) {

@@ -24,13 +24,18 @@ import { LavaSystem } from './lava'
 import { AshFall, Pyroclastic, Fountains, LavaJet, Debris, Lightning, Shockwave } from './effects'
 import { PostFX } from './post'
 import { AdaptiveResolution } from './adaptiveResolution'
-import { openingBlast, resetVolcanoAudio, updateVolcanoAudio } from '../lib/audio'
+import { openingBlast, resetVolcanoAudio, updateVolcanoAudio, updateWeatherAudio, weatherThunder } from '../lib/audio'
 import type { VolcanoSoundState } from '../lib/volcanoSound'
 import { FORMATION_SECONDS } from '../sim/timing'
 import { MagmaInterior } from './magmaInterior'
 import { chamberInstruments } from '../sim/chamberInstruments'
 import { FormationSystem } from './formation'
 import { FORMATION_EVENTS, formationActivity, formationReservoir } from '../sim/formation'
+import { WEATHER, solarLighting, type WeatherKind } from '../sim/lighting'
+import { WeatherSystem } from './weather'
+import { GroundDetail } from './groundDetail'
+import { linkDaylight } from './daylight'
+import { SmokeLighting } from './smokeLighting'
 
 export interface SceneCallbacks {
   onPhase: (phase: Phase) => void
@@ -69,6 +74,16 @@ export class VolcanoScene {
   debris!: Debris
   lightning!: Lightning
   shockwave!: Shockwave
+  weather!: WeatherSystem
+  groundDetail!: GroundDetail
+  private atmosphereDensity = 1
+  private atmosphereTint: THREE.Color | null = null
+  private readonly projectedSource = new THREE.Vector3()
+  private readonly viewSource = new THREE.Vector3()
+  private dynamicShadowTime = 0
+  private readonly daylightUniform = { value: 1 }
+  readonly smokeLighting = new SmokeLighting()
+  private lastWeatherStrike = 0
 
   private clock = new THREE.Timer()
   private time = 0
@@ -88,6 +103,25 @@ export class VolcanoScene {
   private erupDur = 36
   private blastFired = false
   private preparingBlast = false
+  private chunksWarmed = false
+
+  /** Excavation chunks and the blast-scar delta field for the opening salvo
+   * depend only on the finished terrain, so bake them while the scene idles
+   * instead of paying for them on the explosion frames. */
+  private prewarmBlast() {
+    const damage = this.openingDamage()
+    if (damage <= this.terrain.blastDamageValue + 0.01) return
+    this.fragments.prepare(this.terrain, damage)
+    this.fragments.prepareStep(3)
+    this.terrain.prepareBlastField(damage)
+    // Chunk geometry is new: its programs and VBOs would otherwise first
+    // appear on the explosion frame. One offscreen frame bakes them in.
+    if (this.fragments.ready) {
+      if (!this.chunksWarmed) { this.chunksWarmed = true; this.warmupPrograms() }
+    } else {
+      this.chunksWarmed = false
+    }
+  }
   private scarStart = 0
   private scarTarget = 0
   private scarFinished = true
@@ -118,6 +152,7 @@ export class VolcanoScene {
   private keys = new Set<string>()
   private waveT = -1
   private waveStrength = 0
+  private shakeOffset = new THREE.Vector3()
   private shadowTerrainVersion = -1
   private shadowForestVersion = -1
   private shadowExtent = -1
@@ -194,8 +229,13 @@ export class VolcanoScene {
     this.clouds = new CloudDeck(this.assets)
     this.applyCloudCoverage(this.env)
     this.scene.add(this.clouds.mesh)
+    this.scene.add(this.clouds.layer)
     this.terrain = new Terrain(this.assets)
     this.scene.add(this.terrain.mesh)
+    this.groundDetail = new GroundDetail(this.terrain, this.assets)
+    this.scene.add(this.groundDetail.mesh)
+    this.weather = new WeatherSystem(this.scene)
+    this.setAtmosphere(this.env.weather ?? 'clear', 1, this.env.fogColor)
     this.formation = new FormationSystem(this.terrain)
     this.scene.add(this.formation.group)
     this.landscape = new Landscape(this.terrain, this.assets)
@@ -231,15 +271,23 @@ export class VolcanoScene {
     this.jet = new LavaJet(this.assets)
     this.scene.add(this.jet.points)
     this.scene.add(this.jet.molten)
+    this.scene.add(...this.jet.emissionLights)
     this.debris = new Debris(this.scene)
     this.lightning = new Lightning(this.scene)
     this.shockwave = new Shockwave(this.scene)
+    linkDaylight(this.water.mesh, this.daylightUniform)
+    for (const object of [this.plume.points, this.blastCloud.points, this.ash.points, this.pyro.points, this.formation.smokeObject]) {
+      this.smokeLighting.attach(object)
+    }
+    this.lava.setSmokeLighting(this.smokeLighting)
 
     this.post = new PostFX(this.renderer, this.scene, this.camera)
 
     this.buildWorld(true)
     this.resize()
     this.applyQuality()
+    this.parkPointLights()
+    this.warmupPrograms()
 
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
@@ -247,6 +295,47 @@ export class VolcanoScene {
     this.renderer.setAnimationLoop(this.tick)
     this.clock.connect(document)
     this.clock.reset()
+  }
+
+  /**
+   * three bakes the point-light count into every lit program, so systems that
+   * toggle group visibility (formation, lava) would recompile the whole scene
+   * at each phase change. Park every point light on a permanent rig: the count
+   * is constant for the life of the page and every variant compiles once at boot.
+   */
+  private parkPointLights() {
+    const rig = new THREE.Group()
+    rig.name = 'point-light-rig'
+    this.scene.add(rig)
+    const lights: THREE.PointLight[] = []
+    this.scene.traverse(o => {
+      if ((o as THREE.PointLight).isPointLight) lights.push(o as THREE.PointLight)
+    })
+    for (const light of lights) rig.attach(light)
+  }
+
+  /**
+   * Compile every program (including eruption-only materials) during boot.
+   * three compiles a material on first render, so without this the opening
+   * explosion frame pays for every new shader at once.
+   */
+  private warmupPrograms() {
+    const hidden: THREE.Object3D[] = []
+    this.scene.traverse(o => {
+      if (!o.visible) { o.visible = true; hidden.push(o) }
+    })
+    try {
+      this.renderer.compile(this.scene, this.camera)
+      // compile() misses shadow-depth and other render-time variants; one
+      // offscreen frame forces them without touching the visible canvas.
+      const rt = new THREE.WebGLRenderTarget(64, 64)
+      this.renderer.setRenderTarget(rt)
+      this.renderer.render(this.scene, this.camera)
+      this.renderer.setRenderTarget(null)
+      rt.dispose()
+    } finally {
+      for (const o of hidden) o.visible = false
+    }
   }
 
   start() {
@@ -535,12 +624,25 @@ export class VolcanoScene {
   private applyCloudCoverage(env: EnvironmentDef) {
     // Coverage is a density threshold: higher means clearer sky.
     const cov = env.hdri === 'overcast' ? 0.26 : env.hdri === 'sunset' ? 0.34 : 0.40
-    this.clouds.setCoverage(cov)
+    const weather = this.weather?.kind ?? 'clear'
+    this.clouds.setCoverage(weather === 'clear' ? cov : WEATHER[weather].cover)
+    this.clouds.setWeather(weather, env.platform)
   }
 
   setHour(hour: number) {
-    this.hour = hour
-    this.skyRig.setHour(hour)
+    this.hour = solarLighting(hour).hour
+    this.skyRig.setHour(this.hour)
+  }
+
+  setAtmosphere(weather: WeatherKind, density: number, color: string) {
+    this.weather.setWeather(weather)
+    this.skyRig.setWeather(weather)
+    this.clouds.setWeather(weather, this.env.platform)
+    this.atmosphereDensity = clamp(density, 0, 3)
+    this.atmosphereTint = new THREE.Color(color)
+    this.skyRig.setAtmosphereTint(this.atmosphereTint)
+    if (weather === 'clear') this.applyCloudCoverage(this.env)
+    else this.clouds.setCoverage(WEATHER[weather].cover)
   }
 
   setAutoOrbit(on: boolean) {
@@ -607,7 +709,8 @@ export class VolcanoScene {
     if (k.has('q')) move.y -= 1
     if (move.lengthSq() < 1e-6) return
     const dist = this.camera.position.distanceTo(this.controls.target)
-    const speed = Math.max(60, dist) * (k.has('shift') ? 2.2 : 0.8) * dt
+    const altitude = Math.max(1, this.camera.position.y - this.terrain.renderedHeight(this.camera.position.x, this.camera.position.z))
+    const speed = Math.max(2, Math.min(dist, altitude * 1.5)) * (k.has('shift') ? 2.2 : 0.8) * dt
     move.normalize().multiplyScalar(speed)
     this.camera.position.add(move)
     this.controls.target.add(move)
@@ -972,12 +1075,29 @@ export class VolcanoScene {
     } else {
       this.controls.autoRotateSpeed = 0.32
     }
+    // Damping decays per update call, so vary frame rate alone would change the
+    // feel; convert the base factor into an equivalent per-frame decay for this
+    // frame's duration.
+    this.controls.dampingFactor =
+      1 - Math.pow(1 - 0.055, Math.min(2.6, Math.max(0.6, dt * 60)))
     this.controls.update()
 
     if (this.phase === 'forming') this.updateForming(dt)
     else if (this.phase === 'erupting') this.updateEruption(dt)
     else if (this.phase === 'aftermath') this.updateAftermath(dt)
     else this.updateIdle(dt)
+
+    const ground = this.terrain.renderedHeight(this.camera.position.x, this.camera.position.z)
+    if (this.roam && this.camera.position.y < ground + 1.2) {
+      const lift = ground + 1.2 - this.camera.position.y
+      this.camera.position.y += lift
+      this.controls.target.y += lift
+    }
+    const near = this.camera.position.y - ground < 200 ? .25 : 15
+    if (this.camera.near !== near) {
+      this.camera.near = near
+      this.camera.updateProjectionMatrix()
+    }
 
     if (this.formed) this.terrain.settleSnow(dt)
     this.updateFX(dt)
@@ -989,14 +1109,24 @@ export class VolcanoScene {
     this.updateTelemetry(dt)
   }
 
+  private formHeavyAccum = 0
   private updateForming(dt: number) {
     const previous = this.formT / FORMATION_SECONDS
     this.formT += dt
     const p = clamp(this.formT / FORMATION_SECONDS, 0, 1)
-    this.terrain.setProgress(p)
-    this.forest.setProgress(p)
+    // The edifice grows over the whole sequence: rebuilding the full terrain
+    // grid in one frame spikes the 1%/0.1% lows. Slice the vertex work across
+    // frames with a small budget instead; forest and chamber stay at 18 Hz.
+    this.terrain.setProgress(p, 3)
+    this.terrain.stepProgress(3)
+    this.formHeavyAccum += dt
+    const heavy = this.formHeavyAccum >= 1 / 18 || p >= 1
+    if (heavy) {
+      this.formHeavyAccum = 0
+      this.forest.setProgress(p)
+      this.interior.update(this.type, this.baseY, this.ventY, p, this.time, formationReservoir(this.type.id, p))
+    }
     this.ventY = this.terrain.analyticProgress(0, 0)
-    this.interior.update(this.type, this.baseY, this.ventY, p, this.time, formationReservoir(this.type.id, p))
     this.formation.update(p, dt, this.time, this.pointScale)
     for (const event of FORMATION_EVENTS[this.type.id]) {
       if (previous < event.start && p >= event.start &&
@@ -1008,6 +1138,8 @@ export class VolcanoScene {
     this.callbacks.onProgress(p)
     if (p >= 1) {
       this.formed = true
+      // No more updateForming calls after this: drain any sliced terrain work.
+      this.terrain.stepProgress(Number.POSITIVE_INFINITY)
       this.formation.finish()
       this.jet.stop()
       this.phase = 'armed'
@@ -1036,7 +1168,10 @@ export class VolcanoScene {
         : this.phase === 'forming' ? this.formT / FORMATION_SECONDS : this.phase === 'idle' ? 0 : 1,
       intensity: this.intensity * this.derived.intensity,
       pressure: this.params.pressure, lavaRate: this.derived.lavaRate,
-      steam: this.derived.steam, ash: this.derived.ashFactor,
+      // During formation the smoke/steam layer follows the visible plumes,
+      // not a continuous schedule.
+      steam: this.phase === 'forming' ? this.formation.activity : this.derived.steam,
+      ash: this.derived.ashFactor,
       lava: this.phase === 'forming' && this.jet.active ? this.terrain.progressValue * 0.3 : activity.lava,
       lahar: activity.lahar, waterContact: activity.steam, distance,
       pan: (dx * m[0] + dy * m[1] + dz * m[2]) / distance,
@@ -1048,6 +1183,7 @@ export class VolcanoScene {
       this.formation.update(1, dt, this.time, this.pointScale)
       this.plume.setIntensity(0.11)
       this.ashLevel = 0
+      this.prewarmBlast()
     } else {
       this.plume.setIntensity(0)
     }
@@ -1210,6 +1346,9 @@ export class VolcanoScene {
     this.blastCloud.update(dt, this.pointScale)
     this.fragments.update(dt)
     this.forest.update(this.camera)
+    if (this.groundDetail.update(dt, this.camera, this.quality !== 'balanced')) {
+      this.renderer.shadowMap.needsUpdate = true
+    }
     this.ash.update(
       this.time,
       this.ashLevel,
@@ -1224,6 +1363,31 @@ export class VolcanoScene {
     this.lightning.update(dt)
     this.shockwave.update(dt)
     this.skyRig.update(dt, this.camera)
+    const solar = solarLighting(this.hour)
+    const daylight = solar.daylight
+    this.daylightUniform.value = .025 + daylight * .975 + this.weather.flash * .5
+    this.lava.setDaylight(this.daylightUniform.value)
+    this.formation.setDaylight(this.daylightUniform.value)
+    this.weather.update(dt, this.time, this.camera, this.terrain, daylight, this.windDir, this.pointScale, this.shakeOffset)
+    updateWeatherAudio({ kind: this.weather.kind, wind: this.params.wind })
+    if (this.weather.strikeId !== this.lastWeatherStrike) {
+      this.lastWeatherStrike = this.weather.strikeId
+      this.viewSource.copy(this.weather.strikePosition).sub(this.camera.position)
+      const distance = this.viewSource.length(), m = this.camera.matrixWorld.elements
+      const pan = (this.viewSource.x*m[0]+this.viewSource.y*m[1]+this.viewSource.z*m[2])/Math.max(1,distance)
+      weatherThunder({ distance, pan })
+    }
+    const weatherShade = this.weather.kind === 'storm' ? .55 : this.weather.kind === 'snow' ? .75 : 1
+    this.smokeLighting.begin(this.camera, .025 + daylight * .975 * weatherShade,
+      Math.max(this.weather.flash, this.lightning.flashValue))
+    for (const source of this.formation.heatSources) this.smokeLighting.add(source)
+    // Cover the vent and separate flanks instead of spending the budget on
+    // several almost coincident samples from one stream.
+    for (let i = 0; i < this.lava.heatSources.length; i += 3) this.smokeLighting.add(this.lava.heatSources[i])
+    for (const light of this.jet.emissionLights) {
+      this.smokeLighting.add({ position: light.position, radius: 350, power: light.intensity / 1e5 }, light.color)
+    }
+    this.post.setFlash(Math.max(this.lightning.flashValue, this.weather.flash))
     if (this.waveT >= 0) {
       this.waveT += dt
       // Start the wave at the approximate shoreline of an oceanic edifice;
@@ -1242,6 +1406,8 @@ export class VolcanoScene {
     }
     this.water.update(this.time, this.skyRig.sunDir, this.skyRig.sun.color, this.camera)
     this.clouds.update(this.time, this.camera, this.skyRig.sunDir, this.skyRig.sun.color, this.dimCurrent)
+    this.clouds.setLighting(daylight, this.weather.kind === 'storm' ? .75 : 0, this.weather.flash,
+      this.skyRig.cloudAmbientColor, solar.twilight)
 
     const targetDim =
       this.phase === 'erupting'
@@ -1250,29 +1416,69 @@ export class VolcanoScene {
           ? 0.12
           : 0
     this.dimCurrent += (targetDim - this.dimCurrent) * Math.min(1, dt * 1.4)
-    this.skyRig.setEruptionDim(this.dimCurrent)
+    this.skyRig.setEruptionDim(Math.max(this.dimCurrent, this.weather.kind === 'storm' ? .65 : this.weather.kind === 'snow' ? .35 : 0))
 
     if (this.scene.fog instanceof THREE.FogExp2) {
       const base = this.env.fogDensity
-      this.scene.fog.density = base * (1 + this.dimCurrent * 0.55)
+      this.scene.fog.density = base * (1 + this.dimCurrent * 0.55) * this.atmosphereDensity
+      this.scene.fog.color.copy(this.skyRig.horizonColor)
+      this.clouds.setHorizon(this.scene.fog.color)
     }
+
+    const au = this.post.atmosphere.uniforms
+    au.uDay.value = daylight
+    au.uLayer.value = this.env.platform + 700
+    au.uWeather.value = this.weather.kind === 'storm' ? 2 : this.weather.kind === 'snow' ? 1 : 0
+    au.uCloudBase.value = this.env.platform + (this.weather.kind === 'snow' ? 3400 : 4200)
+    au.uDensity.value = (WEATHER[this.weather.kind].density + this.env.fogDensity * .15) * this.atmosphereDensity
+    au.uFogColor.value.copy((this.scene.fog as THREE.FogExp2).color)
+    this.projectedSource.copy(this.camera.position).addScaledVector(this.skyRig.sunDir, 60000).project(this.camera)
+    au.uSun.value.set(this.projectedSource.x * .5 + .5, this.projectedSource.y * .5 + .5,
+      this.skyRig.sunDir.dot(this.camera.getWorldDirection(this.viewSource)) > 0 ? 1 : 0)
+    if (this.weather.kind === 'storm' || this.weather.kind === 'snow') au.uSun.value.z = 0
+    au.uSunColor.value.copy(this.skyRig.sun.color)
+    au.uSunDirection.value.copy(this.skyRig.sunDir)
+    au.uSunPower.value = this.skyRig.sun.intensity / 3.6
+    au.uSunView.value.copy(this.skyRig.sunDir).transformDirection(this.camera.matrixWorldInverse)
+    au.uShadowMatrix.value.copy(this.skyRig.sun.shadow.matrix)
+    au.tSunShadow.value = this.skyRig.sun.shadow.map?.depthTexture ?? null
+    au.uShadowReady.value = au.tSunShadow.value && this.skyRig.sun.castShadow ? 1 : 0
+    this.post.bloom.threshold = 1.05 + daylight * .25
+    let sourceCount = 0
+    for (const sources of [this.lava.heatSources, this.formation.heatSources]) for (const source of sources) {
+      if (sourceCount >= 12) break
+      if (source.power <= .001) continue
+      this.viewSource.copy(source.position).applyMatrix4(this.camera.matrixWorldInverse)
+      if (this.viewSource.z >= -1) continue
+      this.projectedSource.copy(source.position).project(this.camera)
+      const radius = clamp(source.radius / -this.viewSource.z, .003, .2)
+      au.uHeat.value[sourceCount].set(this.projectedSource.x * .5 + .5, this.projectedSource.y * .5 + .5, radius, source.power)
+      au.uHeatDepth.value[sourceCount] = -this.viewSource.z
+      sourceCount++
+    }
+    au.uHeatCount.value = sourceCount
 
     const vent = new THREE.Vector3(0, this.ventY + 120, 0).project(this.camera)
     this.ventUV.set(vent.x * 0.5 + 0.5, vent.y * 0.5 + 0.5)
-    this.post.setHeat(this.phase === 'erupting' ? this.intensity * 0.9 : this.phase === 'aftermath' ? 0.15 : 0, this.ventUV)
+    // Surface-routed, depth-aware shimmer now runs in HDR, before tone mapping.
+    this.post.setHeat(0, this.ventUV)
   }
 
   private render(dt: number) {
     let shake = 0
     if (this.phase === 'erupting') {
       shake = this.intensity * this.derived.intensity * 0.0055 * this.camera.position.distanceTo(this.controls.target)
-    } else if (this.phase === 'forming') {
-      shake = 0.0006 * this.camera.position.distanceTo(this.controls.target)
     }
+    // Snowfall reads as camera shake riding the flakes; with snow on, the
+    // screen stays steady and the weather carries the motion.
+    if (this.weather.kind === 'snow') shake = 0
     if (shake > 0) {
       const ox = (Math.random() - 0.5) * shake
       const oy = (Math.random() - 0.5) * shake
       const oz = (Math.random() - 0.5) * shake
+      // Precipitation compensates for this offset so the shake never rides
+      // the rain or snow.
+      this.shakeOffset.set(ox, oy, oz)
       this.camera.position.x += ox
       this.camera.position.y += oy
       this.camera.position.z += oz
@@ -1281,6 +1487,7 @@ export class VolcanoScene {
       this.camera.position.y -= oy
       this.camera.position.z -= oz
     } else {
+      this.shakeOffset.set(0, 0, 0)
       this.post.render(dt)
     }
   }
@@ -1295,14 +1502,17 @@ export class VolcanoScene {
     const terrainVersion = this.terrain.geometry.getAttribute('position').version
     const forestVersion = this.forest.shadowVersion
     const extent = (light.shadow.camera as THREE.OrthographicCamera).right
+    const dynamic = (this.debris.active || this.jet.active || this.phase === 'forming') &&
+      this.time - this.dynamicShadowTime > (this.phase === 'forming' ? 0.25 : 0.1)
     if (
-      terrainVersion !== this.shadowTerrainVersion ||
+      dynamic || terrainVersion !== this.shadowTerrainVersion ||
       forestVersion !== this.shadowForestVersion ||
       extent !== this.shadowExtent ||
       this.shadowSunPosition.distanceToSquared(light.position) > 0.01 ||
       this.shadowSunTarget.distanceToSquared(light.target.position) > 0.01
     ) {
       this.renderer.shadowMap.needsUpdate = true
+      this.dynamicShadowTime = this.time
       this.shadowTerrainVersion = terrainVersion
       this.shadowForestVersion = forestVersion
       this.shadowExtent = extent
@@ -1415,6 +1625,8 @@ export class VolcanoScene {
     this.shockwave.dispose()
     this.skyRig.dispose()
     this.clouds.dispose()
+    this.weather.dispose()
+    this.groundDetail.dispose()
     this.post.dispose()
     this.assets.dispose()
     this.renderer.dispose()

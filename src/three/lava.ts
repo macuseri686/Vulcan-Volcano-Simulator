@@ -14,12 +14,18 @@ import { ContactSteam, type SteamContact } from './contactSteam'
 import { isWaterContact } from '../sim/waterContact'
 import { drapeGeometrySteps } from './drape'
 import { lavaVertex, lavaFragment, lakeSurfaceGeometry, clipLakeToBedSteps } from './lavaSurface'
+import { lavaRadiance } from '../sim/lighting'
+import { linkDaylight } from './daylight'
+import type { SmokeLighting } from './smokeLighting'
 
 function lavaMaterial(assets: AssetLibrary, ownReveal = false, lake = false) {
   const uniforms: Record<string, THREE.IUniform> = {
     ...THREE.UniformsLib.fog,
     uTime: { value: 0 },
     uHeat: { value: 0 },
+    uRadiance: { value: 0 },
+    uTemperature: { value: 1140 },
+    uDaylight: { value: 1 },
     uReveal: { value: ownReveal ? 1 : 0 },
     uLake: { value: lake ? 1 : 0 },
     tCrust: { value: assets.crust },
@@ -120,6 +126,10 @@ export class LavaSystem {
   private lakeMat: ReturnType<typeof lavaMaterial>
   private lahar: ReturnType<typeof laharMaterial>
   private light: THREE.PointLight
+  private flowLights: THREE.PointLight[] = []
+  readonly heatSources = Array.from({ length: 12 }, () => ({ position: new THREE.Vector3(), radius: 0, power: 0 }))
+  private temperature = 1140
+  private readonly daylightUniform = { value: 1 }
   private terrain: Terrain | null = null
   private assets: AssetLibrary
   private reveal = 0
@@ -211,6 +221,12 @@ export class LavaSystem {
     this.light.position.set(0, 0, 0)
     this.light.castShadow = false
     this.group.add(this.light)
+    // Fixed light count avoids shader recompilation as fronts advance/cool.
+    for (let i = 0; i < 6; i++) {
+      const light = new THREE.PointLight(0xff651b, 0, 1600, 2)
+      this.flowLights.push(light)
+      this.group.add(light)
+    }
 
   }
 
@@ -247,6 +263,7 @@ export class LavaSystem {
     cameraAzimuth = 0,
   ) {
     this.terrain = terrain
+    this.temperature = params.temperature
     this.buildSeed = Math.floor(Math.random() * 99999)
 
     const main = lavaMaterial(this.assets, false)
@@ -757,7 +774,26 @@ export class LavaSystem {
     this.terrain?.setLavaHeat(this.heat)
     this.main.uniforms.uHeat.value = this.heat
     this.lakeMat.uniforms.uHeat.value = this.heat
-    this.light.intensity = this.heat * 2.3e5
+    const thermal = lavaRadiance(this.heat, this.temperature)
+    for (const m of [this.main, this.lakeMat]) {
+      m.uniforms.uRadiance.value = thermal.power
+      m.uniforms.uTemperature.value = thermal.celsius
+    }
+    this.light.intensity = thermal.power * this.reveal * 2.3e5
+  }
+
+  setDaylight(value: number) {
+    this.daylightUniform.value = value
+    this.main.uniforms.uDaylight.value = value
+    this.lakeMat.uniforms.uDaylight.value = value
+    this.contactSteam.setDaylight(value)
+    // Materials are replaced when an eruption's preparation starts.
+    for (const mesh of this.lahars) linkDaylight(mesh, this.daylightUniform)
+    for (const points of this.laharSpray) linkDaylight(points, this.daylightUniform)
+  }
+
+  setSmokeLighting(lighting: SmokeLighting) {
+    this.contactSteam.setLighting(lighting)
   }
 
   update(time: number, pointScale = 1200) {
@@ -767,7 +803,36 @@ export class LavaSystem {
     this.sprayUniforms.uTime.value = time
     this.sprayUniforms.uScale.value = pointScale
     this.contactSteam.update(time, this.reveal, this.heat, pointScale)
-    this.light.intensity = this.heat * 2.3e5 * (0.86 + 0.14 * Math.sin(time * 8.2))
+    const thermal = lavaRadiance(this.heat, this.temperature)
+    const power = thermal.power * (this.built ? this.reveal : 0)
+    this.light.intensity = power * 2.3e5 * (0.94 + 0.06 * Math.sin(time * 8.2))
+    this.light.color.setRGB(1, .12 + thermal.warmth * .3, .015 + thermal.warmth * .05)
+    for (let i = 0; i < this.heatSources.length; i++) {
+      const source = this.heatSources[i]
+      source.power = 0
+      const flow = this.thermalRoutes[Math.floor(i / 3) % Math.max(1, this.thermalRoutes.length)]
+      if (flow?.points.length) {
+        const local = clamp((this.reveal - flow.phase) / Math.max(.001, 1 - flow.phase), 0, 1)
+        const index = Math.floor(local * (.2 + (i % 3) * .36) * (flow.points.length - 1))
+        source.position.copy(flow.points[index])
+        source.position.y += 20
+        source.radius = Math.max(80, flow.width * 2)
+        source.power = power * Math.min(1, local * 10)
+      }
+      if (i === 0 && this.thermalLake) {
+        source.position.copy(this.light.position)
+        source.radius = Math.max(100, this.thermalLake.radius)
+        source.power = power
+      }
+    }
+    for (let i = 0; i < this.flowLights.length; i++) {
+      const source = this.heatSources[i * 2]
+      const light = this.flowLights[i]
+      light.position.copy(source.position)
+      light.intensity = source.power * 1.8e5
+      light.distance = Math.max(500, source.radius * 5)
+      light.color.copy(this.light.color)
+    }
   }
 
   reset() {
@@ -800,6 +865,8 @@ export class LavaSystem {
     }
     this.setReveal(0)
     this.setHeat(0)
+    for (const light of this.flowLights) light.intensity = 0
+    for (const source of this.heatSources) source.power = 0
     this.built = false
   }
 
@@ -816,5 +883,6 @@ export class LavaSystem {
     this.contactSteam.dispose()
     this.scene.remove(this.group)
     this.light.dispose()
+    for (const light of this.flowLights) light.dispose()
   }
 }

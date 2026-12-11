@@ -158,7 +158,8 @@ export class Water {
           if (uWave.w > 0.001) {
             float d = length(w - uWave.xy);
             float width = 100.0 + uWave.z * 0.025;
-            float ring = exp(-pow((d - uWave.z) / width, 2.0));
+            float ringArg = (d - uWave.z) / width;
+            float ring = exp(-ringArg * ringArg);
             float front = smoothstep(uWave.z + width * 0.2, uWave.z - width * 0.6, d);
             g += normalize(w - uWave.xy + 0.001) * ring * uWave.w * 0.8;
             // A leading crest, then a dark trough behind it.

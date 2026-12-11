@@ -19,15 +19,17 @@ afterEach(() => vi.unstubAllGlobals())
 describe('licensed volcano recordings', () => {
   it('loads local assets and tolerates a missing recording independently', async () => {
     const fetcher = vi.fn(async (url: string) => ({
-      ok: url.includes('ambience'), status: 404,
+      ok: url.includes('ambience') || url.includes('rumble') || url.includes('roar'), status: 404,
       arrayBuffer: async () => new ArrayBuffer(4),
     }))
     vi.stubGlobal('fetch', fetcher)
     const loaded = await loadVolcanoRecordings(context())
     expect(loaded.blast).toBeUndefined()
     expect(loaded.ambience).toBeDefined()
+    expect(loaded.rumble).toBeDefined()
+    expect(loaded.roar).toBeDefined()
     expect(loaded.impact).toBeUndefined()
-    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(fetcher).toHaveBeenCalledTimes(5)
     expect(fetcher.mock.calls.every(([url]) => url.startsWith('/assets/audio/'))).toBe(true)
   })
   it('falls back to synthesis on network or decoding failure', async () => {
@@ -36,6 +38,8 @@ describe('licensed volcano recordings', () => {
     expect(loaded.blast).toBeUndefined()
     expect(loaded.impact).toBeUndefined()
     expect(loaded.ambience).toBeUndefined()
+    expect(loaded.rumble).toBeUndefined()
+    expect(loaded.roar).toBeUndefined()
   })
   it('crossfades the loop seam without changing the middle of the recording', () => {
     const input = buffer(), output = seamlessRecording(context(), input)
