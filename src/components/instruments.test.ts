@@ -170,6 +170,23 @@ describe('observatory SVG instruments', () => {
     expect(html).not.toContain('M328 134h65v60') // No small rectangular gear box.
   })
 
+  it('vents varied decorative steam at the piston and the right-hand pipe', async () => {
+    const idle = await renderToString(createSSRApp(WorkshopTrim, { variant: 'deck', running: false }))
+    expect(idle).not.toContain('class="lever-steam"')
+    const html = await renderToString(createSSRApp(WorkshopTrim, { variant: 'deck', running: true, steamBurst: 1 }))
+    expect(html.match(/class="lever-steam__piston"/g)).toHaveLength(1)
+    expect(html).not.toContain('lever-steam__gears')
+    expect(html.match(/class="lever-steam__pipe"/g)).toHaveLength(1)
+    expect(html.match(/class="lever-steam__puff"/g)).toHaveLength(26)
+    const shapes = [...html.matchAll(/style="(--steam-delay:[^"]+)"/g)].map(match => match[1])
+    expect(new Set(shapes).size).toBe(26)
+    const next = await renderToString(createSSRApp(WorkshopTrim, { variant: 'deck', running: true, steamBurst: 2 }))
+    const nextShapes = [...next.matchAll(/style="(--steam-delay:[^"]+)"/g)].map(match => match[1])
+    expect(nextShapes).not.toEqual(shapes)
+    expect(html).toContain('pointer-events="none"')
+    expect(html).toContain('aria-hidden="true"')
+  })
+
   it('leaves the imported crank stationary while inactive', async () => {
     const html = await renderToString(createSSRApp(WorkshopTrim, { variant: 'deck', running: false }))
     expect(html).toContain('train-rod-assembly')
@@ -189,7 +206,7 @@ describe('observatory SVG instruments', () => {
         expect(html).toContain('perspective-lever')
         expect(html).not.toContain('class="primary-button')
         expect(html.includes('perspective-lever--loading')).toBe(phase === 'forming' || phase === 'erupting')
-        expect((html.match(/\bis-twitching\b/g) ?? []).length).toBe(phase === 'erupting' ? 2 : 0)
+        expect(html).not.toContain('is-twitching') // Needles follow live events, not a phase-wide CSS loop.
         if (phase === 'idle') expect(html).toContain('aria-label="Form"')
         if (phase === 'armed' || phase === 'aftermath') expect(html).toContain('aria-label="Erupt"')
         // Pressure connects directly down to the case, never around its corner.

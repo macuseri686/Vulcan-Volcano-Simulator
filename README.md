@@ -21,6 +21,8 @@ Vulcan doubles as a capability demo. The station — scene, UI, tests and docs �
 - **Cinematic instruments** — brass-and-bakelite console, perspective lever, analogue gauges, auto-orbit, free camera, adaptive resolution and synthesized eruption audio.
 - **Day, night and weather** — 24-hour sun/moon lighting, photographic HDR sky/probe blending, temperature-driven lava bounce lights, rolling volumetric fog, snowstorms and thunderstorms with rain and visible cloud-to-ground lightning.
 
+The pressure and magma-temperature dials follow live formation episodes, visible lava-front advance, molten-jet discharge pulses and the actual opening blast. Pressure charges and vents quickly; the temperature probe has slower thermal inertia, tracks fresh hot magma and eases down during cooling. These are illustrative chamber readings driven by scene activity, not a separate fluid-dynamics solver or the cooled surface temperature of lava.
+
 ## Rendering controls and limits
 
 Open **View** to change the time (00:00–23:54), weather, atmosphere density and tint at any point, including during formation and eruptions. Use free camera for close-ground inspection; movement slows near the ground.

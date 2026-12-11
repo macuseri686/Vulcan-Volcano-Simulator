@@ -846,6 +846,13 @@ export class LavaJet {
     this.rateMultiplier = Math.max(0, multiplier)
   }
 
+  /** The same vent pulses used to spawn the visible molten jet. */
+  get dischargeActivity() {
+    if (!this.active || !this.vents.length) return 0
+    const activity = this.ventActivity.reduce((sum, value) => sum + value, 0) / this.vents.length
+    return clamp(this.rateMultiplier * (0.2 + activity * 1.5) / 1.7, 0, 1)
+  }
+
   update(dt: number, time: number) {
     if (!this.active) return
     this.time = time

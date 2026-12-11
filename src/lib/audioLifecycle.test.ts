@@ -5,6 +5,7 @@ const calls = vi.hoisted(() => ({
   update: vi.fn(), blast: vi.fn(), reset: vi.fn(), dispose: vi.fn(),
   weatherUpdate: vi.fn(), thunder: vi.fn(), weatherReset: vi.fn(), weatherDispose: vi.fn(),
   volcanoUpdate: vi.fn(), volcanoSetRecordings: vi.fn(),
+  steamStart: vi.fn(),
 }))
 vi.mock('./weatherAudio', () => ({
   WeatherAudioEngine: class {
@@ -30,6 +31,7 @@ class Parameter {
   setValueAtTime(v: number) { this.value = v }
   linearRampToValueAtTime(v: number) { this.value = v }
   setTargetAtTime(v: number) { this.value = v }
+  exponentialRampToValueAtTime(v: number) { this.value = v }
 }
 class Node {
   gain = new Parameter()
@@ -39,17 +41,24 @@ class Node {
   ratio = new Parameter()
   attack = new Parameter()
   release = new Parameter()
+  Q = new Parameter()
   connect(node: Node) { return node }
   disconnect() {}
 }
 class Context {
   state = 'suspended'
   currentTime = 0
+  sampleRate = 8000
   destination = new Node()
   createGain() { return new Node() }
   createBiquadFilter() { return new Node() }
   createDynamicsCompressor() { return new Node() }
   createWaveShaper() { return new Node() }
+  createBuffer(_channels: number, length: number) {
+    const data = new Float32Array(length)
+    return { getChannelData: () => data }
+  }
+  createBufferSource() { return Object.assign(new Node(), { playbackRate: new Parameter(), start: calls.steamStart, stop() {} }) }
   async resume() { this.state = 'running' }
   async suspend() { this.state = 'suspended' }
   async close() { this.state = 'closed' }
@@ -75,6 +84,23 @@ afterEach(async () => {
 })
 
 describe('sound controls and lifecycle', () => {
+  it('plays the steam cue only when audible and never replays a missed release', async () => {
+    const audio = await import('./audio')
+    audio.steamRelease()
+    expect(calls.steamStart).not.toHaveBeenCalled()
+    await audio.enableAudio()
+    expect(calls.steamStart).not.toHaveBeenCalled()
+    audio.steamRelease()
+    expect(calls.steamStart).toHaveBeenCalledTimes(1)
+    audio.setAudioEnabled(false)
+    audio.steamRelease()
+    expect(calls.steamStart).toHaveBeenCalledTimes(1)
+    await audio.enableAudio()
+    expect(calls.steamStart).toHaveBeenCalledTimes(1)
+    Object.assign(document, { hidden: true })
+    audio.steamRelease()
+    expect(calls.steamStart).toHaveBeenCalledTimes(1)
+  })
   it('stays silent until enabled and does not replay a missed opening blast', async () => {
     const audio = await import('./audio')
     audio.updateVolcanoAudio(state)

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { state, actions } from '../sim/store'
 import UiIcon from './UiIcon.vue'
 import InstrumentGauge from './InstrumentGauge.vue'
@@ -8,6 +8,20 @@ import CaseHardware from './CaseHardware.vue'
 import UiPerspectiveLever from './gamelab/UiPerspectiveLever.vue'
 import UiLcdDisplay from './gamelab/UiLcdDisplay.vue'
 import { formationStage } from '../sim/formation'
+import { steamRelease } from '../lib/audio'
+const steamBurst = ref(0)
+let steamTimer = 0
+let steamSequence = 0
+watch(() => state.phase, (phase, previous) => {
+  if (phase === previous) return
+  window.clearTimeout(steamTimer)
+  if (phase === 'forming' || phase === 'erupting') {
+    steamBurst.value = ++steamSequence
+    steamRelease()
+    steamTimer = window.setTimeout(() => { steamBurst.value = 0 }, 3700)
+  } else steamBurst.value = 0
+})
+onBeforeUnmount(() => window.clearTimeout(steamTimer))
 const busy = computed(() => state.phase === 'forming' || state.phase === 'erupting')
 const canErupt = computed(() => state.phase === 'armed' || state.phase === 'aftermath')
 const progress = computed(() => Math.min(100, Math.max(0, Math.round(state.telemetry.progress * 100))))
@@ -33,9 +47,9 @@ function run() { if (!busy.value) canErupt.value ? actions.erupt() : actions.for
   <footer class="sequence-bar" aria-label="Simulation sequence">
     <CaseHardware />
     <div class="deck-instruments">
-      <WorkshopTrim variant="deck" :running="busy" />
-      <InstrumentGauge class="pressure-instrument" label="Pressure" :value="state.telemetry.pressure" :max="300" unit="MPa" :twitch="state.phase === 'erupting'" />
-      <InstrumentGauge class="thermal-instrument" label="Magma" :value="state.telemetry.temperature" :max="1500" unit="°C" :twitch="state.phase === 'erupting'" />
+      <WorkshopTrim variant="deck" :running="busy" :steam-burst="steamBurst" />
+      <InstrumentGauge class="pressure-instrument" label="Pressure" :value="state.telemetry.pressure" :max="300" unit="MPa" />
+      <InstrumentGauge class="thermal-instrument" label="Magma" :value="state.telemetry.temperature" :max="1500" unit="°C" />
     </div>
     <UiLcdDisplay
       class="sequence-status"

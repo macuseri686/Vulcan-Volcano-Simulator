@@ -13,6 +13,7 @@ let weatherEngine: WeatherAudioEngine | null = null
 let latestWeather: WeatherSoundState | null = null
 let enabled = false
 let noiseBuffer: AudioBuffer | null = null
+let steamBuffer: AudioBuffer | null = null
 let latest: VolcanoSoundState | null = null
 let suspendTimer = 0
 
@@ -155,18 +156,20 @@ export function disposeAudio() {
   if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {})
   ctx = null
   noiseBuffer = null
+  steamBuffer = null
   latest = null
   enabled = false
 }
 
-function envelope(node: AudioNode, level: number, attack = 0.002, decay = 0.12) {
+function envelope(node: AudioNode, level: number, attack = 0.002, decay = 0.12, hold = 0) {
   if (!ctx || !master) return
   const gain = ctx.createGain(), now = ctx.currentTime
   gain.gain.setValueAtTime(0.0001, now)
   gain.gain.exponentialRampToValueAtTime(Math.max(0.0001, level), now + attack)
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + attack + decay)
+  if (hold > 0) gain.gain.setValueAtTime(Math.max(0.0001, level), now + attack + hold)
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + attack + hold + decay)
   node.connect(gain).connect(master)
-  window.setTimeout(() => gain.disconnect(), (attack + decay + 0.1) * 1000)
+  window.setTimeout(() => gain.disconnect(), (attack + hold + decay + 0.1) * 1000)
 }
 
 export function click(strength = 1) {
@@ -203,6 +206,30 @@ export function thunk() {
   source.start()
   source.stop(ctx.currentTime + 0.3)
   tick()
+}
+
+/** Short pneumatic release from the console, never queued or replayed. */
+export function steamRelease() {
+  if (!audioReady() || !ctx) return
+  if (!steamBuffer) {
+    steamBuffer = ctx.createBuffer(1, Math.round(ctx.sampleRate * 2.5), ctx.sampleRate)
+    const data = steamBuffer.getChannelData(0)
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.8
+  }
+  const source = ctx.createBufferSource()
+  source.buffer = steamBuffer
+  source.playbackRate.value = 0.96 + Math.random() * 0.08
+  const filter = ctx.createBiquadFilter()
+  filter.type = 'bandpass'
+  filter.Q.value = 0.65
+  const now = ctx.currentTime
+  filter.frequency.setValueAtTime(2200 + Math.random() * 400, now)
+  filter.frequency.exponentialRampToValueAtTime(900 + Math.random() * 200, now + 2)
+  source.connect(filter)
+  envelope(filter, 0.14, 0.018, 1.2, 1)
+  source.onended = () => { source.disconnect(); filter.disconnect() }
+  source.start(now)
+  source.stop(now + 2.35)
 }
 
 export function relay() {

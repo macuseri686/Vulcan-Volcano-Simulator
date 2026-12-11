@@ -29,7 +29,7 @@ import { openingBlast, resetVolcanoAudio, updateVolcanoAudio, updateWeatherAudio
 import type { VolcanoSoundState } from '../lib/volcanoSound'
 import { FORMATION_SECONDS } from '../sim/timing'
 import { MagmaInterior } from './magmaInterior'
-import { chamberInstruments } from '../sim/chamberInstruments'
+import { chamberInstruments, ChamberInstrumentResponse } from '../sim/chamberInstruments'
 import { FormationSystem } from './formation'
 import { FORMATION_EVENTS, formationActivity, formationReservoir } from '../sim/formation'
 import { WEATHER, solarLighting, type WeatherKind } from '../sim/lighting'
@@ -132,6 +132,10 @@ export class VolcanoScene {
   private dimCurrent = 0
   private fps = 60
   private telemetryTimer = 0
+  private chamberReadings = new ChamberInstrumentResponse()
+  private gaugeBlastAt = -Infinity
+  private gaugeLeverAt = -Infinity
+  private gaugeBlastStrength = 0
   private pointScale = 1200
   private tween: {
     p0: THREE.Vector3
@@ -778,6 +782,7 @@ export class VolcanoScene {
     this.callbacks.onProgress(0)
     this.resetFX()
     this.terrain.resetDeposits()
+    this.gaugeLeverAt = this.time
     this.terrain.setBlastDamage(0)
     this.terrain.resetSnow()
     this.terrain.setProgress(0)
@@ -792,6 +797,9 @@ export class VolcanoScene {
 
   erupt() {
     if (!this.formed) return
+    this.gaugeLeverAt = this.time
+    this.gaugeBlastAt = -Infinity
+    this.gaugeBlastStrength = 0
     this.formation.clear()
     this.interior.hide()
     this.phase = 'erupting'
@@ -841,6 +849,9 @@ export class VolcanoScene {
   }
 
   private openBlast() {
+    this.gaugeBlastAt = this.time
+    this.gaugeBlastStrength = this.derived.intensity *
+      (['Plinian', 'Ultra-Plinian', 'Vulcanian', 'Peléan', 'Strombolian', 'Surtseyan', 'Phreatic'].includes(this.derived.style) ? 1 : 0.12)
     openingBlast({ ...this.soundState(), intensity: this.derived.intensity })
     if (this.env.water) this.waveT = 0
     const style = this.derived.style
@@ -1025,6 +1036,10 @@ export class VolcanoScene {
   }
 
   private resetFX() {
+    this.chamberReadings.reset()
+    this.gaugeLeverAt = -Infinity
+    this.gaugeBlastAt = -Infinity
+    this.gaugeBlastStrength = 0
     this.formation.clear()
     this.interior.hide()
     this.preparingBlast = false
@@ -1529,15 +1544,31 @@ export class VolcanoScene {
   }
 
   private updateTelemetry(dt: number) {
+    const progress = this.phase === 'forming' ? this.formT / FORMATION_SECONDS
+      : this.phase === 'erupting' ? this.erupT / this.erupDur : 1
+    const forming = this.phase === 'forming'
+    const formation = forming ? this.formation.chamberActivity : { discharge: 0, heat: 0 }
+    const event = forming ? formationActivity(this.type.id, progress) : { tephra: 0, steam: 0, collapse: 0 }
+    const lava = this.lava.audioActivity
+    const readings = this.chamberReadings.step(chamberInstruments(this.params, this.phase, progress, this.lavaHeat, {
+      kind: this.type.id,
+      discharge: forming ? formation.discharge : Math.max(this.jet.dischargeActivity, lava.lava * 0.65),
+      heat: forming ? formation.heat : Math.max(lava.lava * this.lavaHeat, this.jet.active ? 0.8 : 0),
+      burst: Math.max(event.tephra, event.steam),
+      collapse: event.collapse,
+      eruptionSeconds: this.erupT,
+      blastAge: this.time - this.gaugeBlastAt,
+      blastStrength: this.gaugeBlastStrength,
+      leverAge: this.time - this.gaugeLeverAt,
+    }), dt, this.phase)
     this.telemetryTimer += dt
-    if (this.telemetryTimer < 0.2) return
+    if (this.telemetryTimer < 1 / 12) return
     this.telemetryTimer = 0
     const d = this.derived
     const active = this.phase === 'erupting' ? this.intensity : 0
-    const progress = this.phase === 'forming' ? this.formT / FORMATION_SECONDS
-      : this.phase === 'erupting' ? this.erupT / this.erupDur : 1
     this.callbacks.onTelemetry({
-      ...chamberInstruments(this.params, this.phase, progress, this.lavaHeat),
+      pressure: readings.pressure,
+      temperature: readings.temperature,
       plume:
         this.phase === 'erupting'
           ? d.columnKm * (0.45 + 0.55 * smoothstep(0, 0.5, this.erupT / this.erupDur))

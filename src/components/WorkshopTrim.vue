@@ -5,8 +5,9 @@ import WelcomeGearCluster from './gamelab/WelcomeGearCluster.vue'
 import WelcomePipe from './gamelab/WelcomePipe.vue'
 import WelcomeSmokeStack from './gamelab/WelcomeSmokeStack.vue'
 import WelcomeTrainRod from './gamelab/WelcomeTrainRod.vue'
+import LeverSteam from './gamelab/LeverSteam.vue'
 
-const props = defineProps<{ variant: 'rail' | 'deck'; running?: boolean }>()
+const props = defineProps<{ variant: 'rail' | 'deck'; running?: boolean; steamBurst?: number }>()
 const id = useId()
 const mount = ref<HTMLElement | null>(null)
 const size = ref({ width: props.variant === 'rail' ? 330 : 760, height: 760, scale: 1 })
@@ -139,6 +140,7 @@ const materials = computed(() => ({
           </g>
         </g>
       </g>
+      <LeverSteam :burst="steamBurst ?? 0" :left="left" :right="right" :case-top="caseTop" />
     </svg>
   </div>
 </template>

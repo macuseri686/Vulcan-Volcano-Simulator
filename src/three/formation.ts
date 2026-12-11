@@ -38,6 +38,11 @@ export class FormationSystem {
   private smokeActivity = 0
   /** Smoothed 0..1 presence of visible smoke/steam/ash puffs. */
   get activity() { return this.smokeActivity }
+  private flowDischarge = 0
+  private surfaceHeat = 0
+  get chamberActivity() {
+    return { discharge: this.flowDischarge, heat: Math.max(this.surfaceHeat, clamp(this.clastLightPower, 0, 1)) }
+  }
   private budgets: number[] = []
   /** Lava flows are routed and built only when their event first activates, so
    * each stream emplaces on the surface as it was at that moment of growth. */
@@ -526,6 +531,8 @@ export class FormationSystem {
   }
 
   update(progress: number, dt: number, time: number, pointScale: number) {
+    this.flowDischarge = 0
+    this.surfaceHeat = 0
     if (!this.type || !this.group.visible) return
     const events = FORMATION_EVENTS[this.type.id]
     // Build each lava stream the instant its event opens, routed on the surface
@@ -585,9 +592,14 @@ export class FormationSystem {
       flow.mesh.visible = progress >= flow.event.start && life.fade > 0
       if (progress < flow.event.start || life.fade <= 0 && flow.frozen) continue
       // Linear reveal: the depositional front advances with the event itself.
+      const previousReveal = flow.u.uReveal.value
       flow.u.uReveal.value = flow.feedOnly ? Math.min(1, life.reveal / .3)
         : flow.poolDepth && flow.feeder ? smoothstep(.2, 1, life.reveal) : life.reveal
       flow.u.uHeat.value = life.heat
+      if (flow.mesh.visible) {
+        this.flowDischarge = Math.max(this.flowDischarge, clamp((flow.u.uReveal.value - previousReveal) / Math.max(0.001, dt) * 4, 0, 1))
+        this.surfaceHeat = Math.max(this.surfaceHeat, life.heat * Math.sqrt(clamp(flow.u.uReveal.value, 0, 1)))
+      }
       // After cooling to a black crust, the stream dissolves into the ground
       // (paired with the deposit relief lifting the terrain beneath it).
       flow.u.uFade.value = life.fade
@@ -650,6 +662,10 @@ export class FormationSystem {
       lobe.mesh.scale.set(lobe.size * (.45 + .55 * growth), lobe.size * (.25 + .8 * growth) * weld, lobe.size * (.7 + .3 * growth))
       lobe.mesh.position.set(lobe.x, this.terrain.renderedHeight(lobe.x, lobe.z) - lobe.size * .22, lobe.z)
       lobe.mesh.material.emissiveIntensity = .2 * (1 - local)
+      if (lobe.mesh.visible) {
+        this.flowDischarge = Math.max(this.flowDischarge, (1 - local) * 0.7)
+        this.surfaceHeat = Math.max(this.surfaceHeat, 1 - local)
+      }
     }
     if (this.groundwater) this.groundwater.visible = progress > .03 && progress < .78
     if (this.type.id === 'caldera' && progress >= .58 && !this.roof.length) this.makeRoof()
@@ -779,6 +795,8 @@ export class FormationSystem {
   }
 
   clear() {
+    this.flowDischarge = 0
+    this.surfaceHeat = 0
     for (const light of this.lights) light.intensity = 0
     for (const source of this.heatSources) source.power = 0
     this.clastLightPower = 0
