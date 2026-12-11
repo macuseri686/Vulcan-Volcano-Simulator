@@ -7,6 +7,7 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 import { GLSL_NOISE } from '../lib/noise'
 import { AtmospherePass } from './atmosphere'
+import { RainGlass, RAIN_GLASS_GLSL } from './rainGlass'
 
 const GradeShader = {
   uniforms: {
@@ -38,6 +39,7 @@ const GradeShader = {
     uniform float uFlash;
     uniform vec2 uResolution;
     ${GLSL_NOISE}
+    ${RAIN_GLASS_GLSL}
 
     void main() {
       vec2 uv = vUv;
@@ -61,12 +63,14 @@ const GradeShader = {
       col.b = texture2D(tDiffuse, uv - dir * ca).b;
 
       col += vec3(0.62, 0.7, 0.86) * uFlash * 0.32;
+      col = rainGlass(col, vUv);
 
       float grain = vhash(uv * uResolution + fract(uTime) * 431.0) - 0.5;
       col += grain * uGrain;
 
       float vig = smoothstep(0.42, 0.98, length(dir) * 1.45);
-      col *= 1.0 - vig * uVignette;
+      // Rain condensation replaces the dark vignette; snow frost keeps it.
+      col *= 1.0 - vig * uVignette * (1.0 - uGlassWet);
 
       gl_FragColor = vec4(col, 1.0);
     }
@@ -80,6 +84,7 @@ export class PostFX {
   grade: ShaderPass
   atmosphere: AtmospherePass
   enabled = true
+  readonly rainGlass = new RainGlass()
 
   constructor(
     private renderer: THREE.WebGLRenderer,
@@ -105,11 +110,13 @@ export class PostFX {
     this.composer.addPass(this.smaa)
 
     this.grade = new ShaderPass(GradeShader)
+    Object.assign(this.grade.uniforms, this.rainGlass.uniforms)
     this.composer.addPass(this.grade)
   }
 
   setSize(w: number, h: number) {
     this.composer.setSize(w, h)
+    this.rainGlass.setSize(this.renderer.domElement.clientWidth || w, this.renderer.domElement.clientHeight || h)
     const dpr = this.renderer.getPixelRatio()
     this.atmosphere.uniforms.uResolution.value.set(w * dpr, h * dpr)
     ;(this.grade.uniforms.uResolution.value as THREE.Vector2).set(
@@ -137,6 +144,7 @@ export class PostFX {
   }
 
   render(dt: number) {
+    this.rainGlass.update(dt)
     const u = this.atmosphere.uniforms
     u.tDepth.value = this.composer.readBuffer.depthTexture
     u.uInverseProjection.value.copy(this.camera.projectionMatrixInverse)
@@ -154,6 +162,7 @@ export class PostFX {
   }
 
   dispose() {
+    this.rainGlass.dispose()
     for (const pass of this.composer.passes) pass.dispose()
     this.composer.dispose()
   }

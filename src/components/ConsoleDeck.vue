@@ -6,6 +6,7 @@ import InstrumentGauge from './InstrumentGauge.vue'
 import WorkshopTrim from './WorkshopTrim.vue'
 import CaseHardware from './CaseHardware.vue'
 import UiPerspectiveLever from './gamelab/UiPerspectiveLever.vue'
+import UiLcdDisplay from './gamelab/UiLcdDisplay.vue'
 import { formationStage } from '../sim/formation'
 const busy = computed(() => state.phase === 'forming' || state.phase === 'erupting')
 const canErupt = computed(() => state.phase === 'armed' || state.phase === 'aftermath')
@@ -36,10 +37,12 @@ function run() { if (!busy.value) canErupt.value ? actions.erupt() : actions.for
       <InstrumentGauge class="pressure-instrument" label="Pressure" :value="state.telemetry.pressure" :max="300" unit="MPa" :twitch="state.phase === 'erupting'" />
       <InstrumentGauge class="thermal-instrument" label="Magma" :value="state.telemetry.temperature" :max="1500" unit="°C" :twitch="state.phase === 'erupting'" />
     </div>
-    <div class="sequence-status" role="status" aria-live="polite">
-      <div class="sequence-title"><strong>{{ label }}</strong></div>
-      <p :title="state.phase === 'forming' ? `Geological time-lapse: ${formationStage(state.typeId, state.telemetry.progress).explanation}` : undefined">{{ description }}</p>
-    </div>
+    <UiLcdDisplay
+      class="sequence-status"
+      :value="label"
+      :label="description"
+      :detail-title="state.phase === 'forming' ? `Geological time-lapse: ${formationStage(state.typeId, state.telemetry.progress).explanation}` : undefined"
+    />
     <div class="sequence-actions">
       <button class="secondary-button reset-button" :disabled="busy || state.phase === 'idle'" title="Reset location (R)" @click="actions.reset()"><UiIcon name="reset" /><span>Reset</span></button>
       <UiPerspectiveLever :loading="busy" :label="buttonLabel" :action-text="buttonLabel" :shortcut="canErupt ? 'E' : 'F'" @activate="run" />

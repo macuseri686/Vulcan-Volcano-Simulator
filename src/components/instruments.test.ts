@@ -11,8 +11,46 @@ import { ENVIRONMENTS } from '../sim/data'
 import ConsoleDeck from './ConsoleDeck.vue'
 import UiPerspectiveLever from './gamelab/UiPerspectiveLever.vue'
 import SpecimenDrawer from './SpecimenDrawer.vue'
+import UiLcdDisplay from './gamelab/UiLcdDisplay.vue'
 
 describe('observatory SVG instruments', () => {
+  it('renders the status LCD as an accessible, non-interactive phosphor readout', async () => {
+    const html = await renderToString(createSSRApp(UiLcdDisplay, {
+      value: 'Building the volcano',
+      label: 'Repeated lava sheets',
+      detailTitle: 'Geological time-lapse: construction in stages.',
+    }))
+    expect(html).toContain('<output')
+    expect(html).toContain('aria-live="polite"')
+    expect(html).toContain('aria-atomic="true"')
+    expect(html).toContain('aria-label="Building the volcano. Repeated lava sheets"')
+    expect(html).toContain('ui-lcd-display__value')
+    expect(html).toContain('ui-lcd-display__label')
+    expect(html).toContain('title="Geological time-lapse: construction in stages."')
+    expect(html).not.toContain('tabindex')
+    expect(html).not.toContain('<button')
+  })
+
+  it('keeps every sequence phase on the LCD without changing the lever controls', async () => {
+    const previous = state.phase
+    try {
+      const phases = {
+        idle: 'Ready to form', forming: 'Building the volcano', armed: 'Ready to erupt',
+        erupting: 'Eruption in progress', aftermath: 'Sequence complete',
+      } as const
+      for (const phase of Object.keys(phases) as (keyof typeof phases)[]) {
+        state.phase = phase
+        const html = await renderToString(createSSRApp(ConsoleDeck))
+        expect(html).toMatch(/<output[^>]*class="ui-lcd-display sequence-status"/)
+        expect(html).toContain(phases[phase])
+        expect(html).toContain('perspective-lever')
+        expect(html).toContain('reset-button')
+      }
+    } finally {
+      state.phase = previous
+    }
+  })
+
   it('restores selectable map thumbnails and locks them during a sequence', async () => {
     const previous = state.phase
     try {

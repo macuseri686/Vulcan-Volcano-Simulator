@@ -23,7 +23,8 @@ button:focus-visible, summary:focus-visible, select:focus-visible, input:focus-v
 .ui-icon { display: inline-block; width: 19px; height: 19px; flex: 0 0 auto; vertical-align: middle; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .eyebrow { font: 9px/1.5 var(--f-mono); letter-spacing: .15em; text-transform: uppercase; color: var(--ui-copper); }
-.stage-grade { background: linear-gradient(90deg, #08111270, transparent 45%), linear-gradient(0deg, #08111280, transparent 22%); mix-blend-mode: normal; }
+.stage-grade { background: linear-gradient(90deg, #08111270, transparent 45%), linear-gradient(0deg, #08111280, transparent 22%); mix-blend-mode: normal; transition: opacity 4s ease; }
+.rain-on-glass .stage-grade { opacity: 0; }
 .stage-grade::after { display: none; }
 
 .ui {
@@ -139,9 +140,7 @@ button:focus-visible, summary:focus-visible, select:focus-visible, input:focus-v
   background: linear-gradient(115deg, #1a2526fa, #192121fa); border: 1px solid #596050; border-top-color: #9e8161; border-radius: 10px;
   box-shadow: 0 15px 40px #0005, inset 0 1px #e7c39712;
 }
-.sequence-title { display: flex; align-items: center; gap: 8px; }
-.sequence-title strong { font-size: 13px; font-weight: 500; color: #e8e7da; }
-.sequence-status p { margin: 7px 0 0 13px; color: #9eaca0; font-size: 11px; }
+.sequence-status { flex: 1; min-width: 0; }
 .sequence-actions { display: flex; align-items: center; gap: 9px; flex: 0 0 auto; }
 .primary-button, .secondary-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 43px; padding: 11px 17px; border-radius: 5px; font: 500 12px/1.2 var(--f-ui); transition: background .15s, border-color .15s; white-space: nowrap; }
 .primary-button { color: #201b15; background: #d7ad7d; border: 1px solid #e1bd96; box-shadow: inset 0 1px #fff5; }
@@ -278,7 +277,7 @@ kbd { display: inline-flex; justify-content: center; align-items: center; min-wi
 @media (max-width: 1150px) {
   .ui { grid-template-columns: 290px minmax(0, 1fr); gap: 18px 22px; padding: 16px 18px 20px; }
   .brand-description { display: none; }.brand-divider { display: none; }
-  .sequence-bar { padding: 17px; gap: 10px; }.sequence-status p { max-width: 190px; line-height: 1.5; }
+  .sequence-bar { padding: 17px; gap: 10px; }
   .sequence-actions { gap: 7px; }.primary-button, .secondary-button { padding: 10px 12px; }
   .sequence-actions kbd, .reset-button span { display: none; }
   .instrument-caption { display: none; }
@@ -306,7 +305,6 @@ kbd { display: inline-flex; justify-content: center; align-items: center; min-wi
   .inspector-heading { padding-top: 19px; }.inspector-heading h2 { font-size: 23px; }
   .workshop-rail { left: -20px; width: 43px; }
   .sequence-bar { min-height: 78px; padding: 14px; gap: 8px; }
-  .sequence-title strong { font-size: 12px; }.sequence-status p { display: none; }
   .sequence-actions { gap: 6px; }.sequence-actions .primary-button { padding: 10px; min-height: 40px; font-size: 11px; }
   .sequence-actions .secondary-button { padding: 10px; min-height: 40px; }
   .deck-instruments { right: 12px; bottom: calc(100% - 5px); }

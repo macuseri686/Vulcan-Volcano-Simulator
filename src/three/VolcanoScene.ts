@@ -9,6 +9,7 @@ import { computeDerived, type Derived } from '../sim/physics'
 import { fissureTrace, WORLD_RADIUS } from '../sim/terrainMath'
 import type { Phase, Quality } from '../sim/store'
 import { clamp, smoothstep } from '../lib/noise'
+import type { GlassPanel } from '../lib/glassPanels'
 import { AssetLibrary } from './textures'
 import { Terrain } from './terrain'
 import { SkyRig } from './sky'
@@ -282,6 +283,7 @@ export class VolcanoScene {
     this.lava.setSmokeLighting(this.smokeLighting)
 
     this.post = new PostFX(this.renderer, this.scene, this.camera)
+    this.post.rainGlass.setWeather(this.weather.kind)
 
     this.buildWorld(true)
     this.resize()
@@ -635,6 +637,7 @@ export class VolcanoScene {
   }
 
   setAtmosphere(weather: WeatherKind, density: number, color: string) {
+    this.post?.rainGlass.setWeather(weather)
     this.weather.setWeather(weather)
     this.skyRig.setWeather(weather)
     this.clouds.setWeather(weather, this.env.platform)
@@ -648,6 +651,10 @@ export class VolcanoScene {
   setAutoOrbit(on: boolean) {
     this.autoOrbit = on
     if (!this.roam) this.controls.autoRotate = on && this.phase !== 'erupting'
+  }
+
+  setGlassPanels(panels: GlassPanel[]) {
+    this.post.rainGlass.setPanels(panels)
   }
 
   /**

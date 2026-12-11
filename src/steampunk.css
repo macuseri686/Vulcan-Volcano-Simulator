@@ -161,8 +161,6 @@
   box-shadow: 0 6px 0 #1b120b, 0 12px 25px #0008, inset 0 0 0 1px #bd955a, 0 0 0 1px #88683c;
 }
 .sequence-bar .case-corner { width: 27px; height: 27px; }
-.sequence-title strong { font: 600 21px/1.1 var(--f-display); color: #e6c890; text-shadow: 0 1px #000; }
-.sequence-status p { font-size: 9px; color: #b6a586; margin-left: 0; }
 .primary-button, .secondary-button {
   border-radius: 4px; min-height: 45px; font: 500 10px/1.2 var(--f-ui);
   text-transform: uppercase; letter-spacing: .05em;
@@ -279,7 +277,6 @@
 }
 @media (max-width: 1150px) {
   .sequence-bar { padding: 18px 21px; }
-  .sequence-title strong { font-size: 19px; }
   .primary-button, .secondary-button { padding: 10px 12px; }
 }
 @media (max-width: 900px) {
@@ -295,7 +292,7 @@
   .brand h1 { font-size: 17px; }
   .top-controls { gap: 4px; }.toolbar-button { min-width: 31px; min-height: 32px; padding: 6px; }
   .topbar .case-corner { width: 18px; height: 18px; }
-  .sequence-bar { padding: 14px 16px; }.sequence-title strong { font-size: 17px; }
+  .sequence-bar { padding: 14px 16px; }
   .sequence-actions .primary-button { font-size: 9px; padding: 10px 8px; }
   .valve-wheel { width: 23px; height: 23px; }
   .scene-heading h2 { font-size: 34px; }

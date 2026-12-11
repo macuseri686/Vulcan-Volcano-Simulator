@@ -15,6 +15,7 @@ import AnalysisPanel from './components/AnalysisPanel.vue'
 import UiIcon from './components/UiIcon.vue'
 import WorkshopTrim from './components/WorkshopTrim.vue'
 import CaseHardware from './components/CaseHardware.vue'
+import { observeGlassPanels } from './lib/glassPanels'
 
 const canvas = ref<HTMLCanvasElement | null>(null)
 const ready = ref(false)
@@ -41,6 +42,7 @@ async function onInspectorKey(event: KeyboardEvent) {
   document.getElementById(`inspector-tab-${inspectorTab.value}`)?.focus()
 }
 let scene: VolcanoScene | null = null
+let stopGlassPanels: (() => void) | undefined
 
 function bridgeFor(s: VolcanoScene): SceneBridge {
   return {
@@ -116,6 +118,7 @@ onMounted(async () => {
     )
     attachScene(bridgeFor(scene))
     await scene.init()
+    stopGlassPanels = observeGlassPanels(panels => scene?.setGlassPanels(panels))
     ready.value = true
     if (import.meta.env.DEV) {
       // Dev convenience for headless capture: ?boot=1&adv=<seconds> runs the
@@ -230,6 +233,7 @@ function onKey(e: KeyboardEvent) {
 onMounted(() => window.addEventListener('keydown', onKey))
 
 onBeforeUnmount(() => {
+  stopGlassPanels?.()
   window.removeEventListener('keydown', onKey)
   window.clearTimeout(hintTimer)
   attachScene(null)
@@ -240,7 +244,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app" :class="{ 'inspector-closed': !inspectorOpen }">
+  <div class="app" :class="{ 'inspector-closed': !inspectorOpen, 'rain-on-glass': state.weather === 'storm' }">
     <div class="stage">
       <canvas ref="canvas" class="webgl"></canvas>
       <div class="stage-grade"></div>
