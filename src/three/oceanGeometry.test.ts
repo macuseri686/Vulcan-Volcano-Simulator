@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createOceanGeometry } from './oceanGeometry'
+import { createOceanGeometry, oceanRingRadius } from './oceanGeometry'
 
 describe('adaptive ocean geometry', () => {
   it('covers the horizon with finer cells near the camera and upward faces', () => {
@@ -13,6 +13,18 @@ describe('adaptive ocean geometry', () => {
     const up = (p.getZ(b) - p.getZ(a)) * (p.getX(c) - p.getX(a)) -
       (p.getX(b) - p.getX(a)) * (p.getZ(c) - p.getZ(a))
     expect(up).toBeGreaterThan(0)
+    geometry.dispose()
+  })
+  it('reserves a dense near field for actual chop and records the geometry sampling footprint', () => {
+    const geometry = createOceanGeometry()
+    const p = geometry.getAttribute('position'), spacing = geometry.getAttribute('aWaveSpacing')
+    expect(spacing.count).toBe(p.count)
+    expect(spacing.getX(1)).toBeGreaterThan(0)
+    expect(spacing.getX(p.count - 1)).toBeGreaterThan(1000)
+    let ring = 1
+    while (oceanRingRadius(ring, 256, 90000) < 500) ring++
+    expect(oceanRingRadius(ring, 256, 90000)-oceanRingRadius(ring-1, 256, 90000)).toBeLessThan(11)
+    expect(Array.from(spacing.array).every(Number.isFinite)).toBe(true)
     geometry.dispose()
   })
 })

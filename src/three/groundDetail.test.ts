@@ -10,7 +10,7 @@ function fixture() {
     renderedHeight: (x: number, z: number) => x * .02 + z * .03,
     forestSurfaceAt: () => ({ vegetation: 0, snow: 0 }),
   }
-  const assets = { textures: { basalt: { albedo: new THREE.Texture(), normal: new THREE.Texture() } } }
+  const assets = { textures: { lava: { albedo: new THREE.Texture(), normal: new THREE.Texture() } } }
   const detail = new GroundDetail(terrain as unknown as Terrain, assets as unknown as AssetLibrary)
   const camera = new THREE.PerspectiveCamera()
   camera.position.set(4, 2, 0)
@@ -18,6 +18,20 @@ function fixture() {
 }
 
 describe('bounded camera-local displaced ground', () => {
+  it('projects local albedo and normals onto all axes rather than stretching XZ UVs', () => {
+    const { detail } = fixture()
+    const shader = {
+      vertexShader: '#include <common>\n#include <begin_vertex>',
+      fragmentShader: '#include <common>\n#include <map_fragment>\n#include <normal_fragment_maps>\n#include <alphatest_fragment>',
+      uniforms: {},
+    }
+    const material = detail.mesh.material as THREE.MeshStandardMaterial
+    material.onBeforeCompile(shader as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer)
+    expect(shader.fragmentShader).toContain('terrainPhoto(map,vReliefPos')
+    expect(shader.fragmentShader).toContain('terrainPhotoNormal(normalMap,vReliefPos')
+    expect(shader.fragmentShader).toContain('vExposure < threshold')
+    detail.dispose()
+  })
   it('builds real, shadow-casting triangles with sub-metre relief', () => {
     const { detail, camera, terrain } = fixture()
     expect(detail.update(.3, camera, true)).toBe(true)

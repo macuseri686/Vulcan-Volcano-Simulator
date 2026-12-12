@@ -12,16 +12,24 @@ export interface TextureSet {
   grass: MapSet
   forest: MapSet
   detail: MapSet
+  lava: MapSet
 }
 
 export interface MapSet {
   albedo: THREE.Texture
   normal?: THREE.Texture
-  rough?: THREE.Texture
+  /** Cooled-lava scalar pack: R = roughness, G = ambient occlusion, B = height. */
+  packed?: THREE.Texture
 }
 
 interface Manifest {
-  textures: Record<string, { albedo?: string; normal?: string; rough?: string }>
+  textures: Record<string, {
+    albedo?: string
+    normal?: string
+    rough?: string
+    ao?: string
+    height?: string
+  }>
   hdri: Record<string, string>
 }
 
@@ -300,6 +308,62 @@ function loadTexture(loader: THREE.TextureLoader, url: string, srgb: boolean) {
   })
 }
 
+function loadImage(url: string) {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image()
+    image.onload = () => resolve(image)
+    image.onerror = () => reject(new Error(`image failed: ${url}`))
+    image.src = url
+  })
+}
+
+/**
+ * Pack three grayscale lava maps into one RGBA texture so the terrain shader
+ * stays inside the WebGL2 fragment texture-unit budget. R = roughness,
+ * G = ambient occlusion, B = displacement height.
+ */
+async function packLavaMaps(urls: { rough?: string; ao?: string; height?: string }) {
+  if (!urls.rough || !urls.ao || !urls.height) return neutralPack()
+  const [roughImg, aoImg, heightImg] = await Promise.all([
+    loadImage(urls.rough), loadImage(urls.ao), loadImage(urls.height),
+  ])
+  const width = roughImg.naturalWidth || roughImg.width
+  const height = roughImg.naturalHeight || roughImg.height
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const ctx = canvas.getContext('2d')!
+  const read = (image: HTMLImageElement) => {
+    ctx.clearRect(0, 0, width, height)
+    ctx.drawImage(image, 0, 0, width, height)
+    return ctx.getImageData(0, 0, width, height).data
+  }
+  const rough = read(roughImg)
+  const ao = read(aoImg)
+  const relief = read(heightImg)
+  const packed = ctx.createImageData(width, height)
+  for (let i = 0; i < packed.data.length; i += 4) {
+    packed.data[i] = rough[i]
+    packed.data[i + 1] = ao[i]
+    packed.data[i + 2] = relief[i]
+    packed.data[i + 3] = 255
+  }
+  ctx.putImageData(packed, 0, 0)
+  const texture = new THREE.CanvasTexture(canvas)
+  texture.colorSpace = THREE.NoColorSpace
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+  texture.needsUpdate = true
+  return texture
+}
+
+function neutralPack() {
+  const texture = new THREE.DataTexture(new Uint8Array([235, 255, 128, 255]), 1, 1, THREE.RGBAFormat)
+  texture.colorSpace = THREE.NoColorSpace
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping
+  texture.needsUpdate = true
+  return texture
+}
+
 export class AssetLibrary {
   textures!: TextureSet
   manifest: Manifest | null = null
@@ -336,6 +400,7 @@ export class AssetLibrary {
       grass: [[74, 82, 52], 33, 1.2],
       forest: [[78, 67, 46], 35, 1.2],
       detail: [[96, 92, 86], 39, 1.8],
+      lava: [[30, 34, 38], 45, 1.7],
     }
 
     let manifest: Manifest | null = null
@@ -350,7 +415,7 @@ export class AssetLibrary {
     const entries = await Promise.all((Object.keys(fallbackSpecs) as (keyof TextureSet)[]).map(async (key) => {
       const entry = manifest?.textures?.[key]
       // Rock uses its matching photographed normal, not the aerial detail map.
-      const needsNormal = key === 'rock' || key === 'detail' || key === 'forest'
+      const needsNormal = key === 'rock' || key === 'detail' || key === 'forest' || key === 'sand' || key === 'lava'
       const tryLoad = (url: string | undefined, srgb: boolean) =>
         url ? loadTexture(loader, url, srgb).catch(() => null) : Promise.resolve(null)
       const [albedo, normal] = await Promise.all([
@@ -360,11 +425,14 @@ export class AssetLibrary {
       const [color, seed, contrast] = fallbackSpecs[key]
       const fallbackAlbedo = albedo ?? noiseCanvas(SIZE, seed, color, contrast)
       fallbackAlbedo.colorSpace = THREE.SRGBColorSpace
-      const fallbackNormal = key === 'rock'
+      const fallbackNormal = key === 'rock' || key === 'lava'
         ? rockNormalForPair(albedo, normal)
         : normal ?? (needsNormal ? proceduralNormal(SIZE, seed + 7, 1.4) : undefined)
-      const set: MapSet = { albedo: fallbackAlbedo, normal: fallbackNormal }
-      for (const t of [set.albedo, set.normal]) {
+      const packed = key === 'lava'
+        ? await packLavaMaps(entry ?? {}).catch(() => neutralPack())
+        : undefined
+      const set: MapSet = { albedo: fallbackAlbedo, normal: fallbackNormal, packed }
+      for (const t of [set.albedo, set.normal, set.packed]) {
         if (t) {
           t.anisotropy = Math.min(8, maxAniso)
           t.needsUpdate = true
@@ -407,7 +475,7 @@ export class AssetLibrary {
     this.hdri.clear()
     const textures = new Set<THREE.Texture>()
     for (const set of Object.values(this.textures ?? {})) {
-      for (const texture of [set.albedo, set.normal, set.rough]) {
+      for (const texture of [set.albedo, set.normal, set.packed]) {
         if (texture) textures.add(texture)
       }
     }

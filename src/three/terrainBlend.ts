@@ -26,8 +26,8 @@ vec4 softenDryMaterials(vec4 weights, vec2 world) {
   // Broad continuous overlap, not a threshold on coarse vertex weights.
   w = w/(vec4(.3)+.7*w);
   vec4 detail = vec4(
-    vnoise(world*.021+13.7),vnoise(world*.018-27.1),
-    vnoise(world*.025+46.3),vnoise(world*.016-8.4))-.5;
+    landNoise(world*.021+13.7),landNoise(world*.018-27.1),
+    landNoise(world*.025+46.3),landNoise(world*.016-8.4))-.5;
   w *= max(vec4(.65),vec4(1.0)+detail*.3*(vec4(1.0)-w));
   return w*sum/max(1e-5,dot(w,vec4(1.0)));
 }

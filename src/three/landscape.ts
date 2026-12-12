@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { EnvironmentDef, Params, VolcanoType } from '../sim/data'
 import { fbm2, GLSL_NOISE, mulberry32 } from '../lib/noise'
 import type { Terrain } from './terrain'
@@ -6,6 +7,7 @@ import type { AssetLibrary } from './textures'
 import { fissureTrace } from '../sim/terrainMath'
 import { hasLandCover, landCoverAt } from '../sim/landcover'
 import { clipWetTriangle } from '../sim/shoreline'
+import { COAST_BAND, COAST_RADIUS } from '../sim/coastalSurface'
 
 type BankGeometry = { positions: number[]; uvs: number[]; colors: number[]; indices: number[] }
 type PointXZ = { x: number; z: number }
@@ -135,8 +137,14 @@ export class Landscape {
     if (env.water) this.rebuildCoast(env)
   }
 
-  /** A feathered wet-rock strip built from the actual terrain/sea intersection. */
+  /** Hide the cached shoreline while the underlying terrain is changing. */
+  suspendCoast() {
+    if (this.coastDetail) this.coastDetail.visible = false
+    this.terrain.setCoastReady(false)
+  }
+
   rebuildCoast(env: EnvironmentDef) {
+    this.terrain.setCoastReady(false)
     if (this.coastBank) {
       this.group.remove(this.coastBank)
       this.coastBank.geometry.dispose()
@@ -152,25 +160,36 @@ export class Landscape {
     const positions = terrain.getAttribute('position')
     const index = terrain.index
     if (!index) return
-    const bank = this.newBank()
     const detailPositions: number[] = [], detailNormals: number[] = [], detailUvs: number[] = []
     const detailSplat: number[] = [], detailExtra: number[] = [], detailForest: number[] = [], detailIndices: number[] = []
+    const detailIce: number[] = [], detailShelter: number[] = [], detailCoast: number[] = []
+    const detailBaseHeight: number[] = []
+    const sourceBaseHeight = terrain.getAttribute('aBaseHeight')
     const sourceNormal = terrain.getAttribute('normal')
     const sourceUv = terrain.getAttribute('uv')
     const sourceSplat = terrain.getAttribute('aSplat')
     const sourceExtra = terrain.getAttribute('aExtra')
     const sourceForest = terrain.getAttribute('aForest')
+    const sourceIce = terrain.getAttribute('aIce')
+    const sourceShelter = terrain.getAttribute('aShelter')
     const sea = env.seaLevel
+    const candidates: number[][] = []
     for (let i = 0; i < index.count; i += 3) {
       const ia = index.getX(i), ib = index.getX(i + 1), ic = index.getX(i + 2)
       const ya = positions.getY(ia), yb = positions.getY(ib), yc = positions.getY(ic)
-      if ((ya > sea && yb > sea && yc > sea) || (ya <= sea && yb <= sea && yc <= sea)) continue
-      // Subdivide just the triangles touching sea level. Small, edge-faded
-      // procedural relief breaks the long straight triangle/sea intersection
-      // while preserving the original terrain at patch boundaries.
-      const vertices = [ia, ib, ic]
+      if (Math.min(ya, yb, yc) >= sea + COAST_BAND || Math.max(ya, yb, yc) <= sea - COAST_BAND) continue
+      const radius = Math.min(...[ia, ib, ic].map(v => Math.hypot(positions.getX(v), positions.getZ(v))))
+      if (radius > COAST_RADIUS + 1000) continue
+      candidates.push([ia, ib, ic])
+    }
+    // Refine only the coastal band; preserve coverage even on very long
+    // coastlines by reducing its subdivision rate, never dropping patches.
+    // One subdivision count makes adjacent patch edges identical: no
+    // T-junction cracks from independent per-triangle refinement levels.
+    const subdivisions = Math.max(2, Math.min(12,
+      Math.floor((Math.sqrt(1 + 8 * 350000 / Math.max(1, candidates.length)) - 3) / 2)))
+    for (const vertices of candidates) {
       const grid: number[][] = []
-      const subdivisions = 6
       for (let j = 0; j <= subdivisions; j++) {
         grid[j] = []
         for (let k = 0; k <= subdivisions - j; k++) {
@@ -178,15 +197,18 @@ export class Landscape {
           const interpolate = (attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttribute, component: number) =>
             weights.reduce((sum, weight, v) => sum + weight * attribute.getComponent(vertices[v], component), 0)
           const x = interpolate(positions, 0), z = interpolate(positions, 2)
-          const edgeFade = Math.max(0, 27 * weights[0] * weights[1] * weights[2])
-          const relief = 8 * edgeFade * (0.3 + 0.7 * fbm2(x * 0.004, z * 0.004, 2, 2, 0.5, 883))
+          const reference = interpolate(positions, 1)
           grid[j][k] = detailPositions.length / 3
-          detailPositions.push(x, interpolate(positions, 1) + 0.12 + relief, z)
+          detailPositions.push(x, this.terrain.coastHeight(x, z, reference), z)
           for (let c = 0; c < 3; c++) detailNormals.push(interpolate(sourceNormal, c))
           for (let c = 0; c < 2; c++) detailUvs.push(interpolate(sourceUv, c))
           for (let c = 0; c < 4; c++) detailSplat.push(interpolate(sourceSplat, c))
           for (let c = 0; c < 2; c++) detailExtra.push(interpolate(sourceExtra, c))
           detailForest.push(interpolate(sourceForest, 0))
+          detailIce.push(interpolate(sourceIce, 0), interpolate(sourceIce, 1))
+          detailShelter.push(interpolate(sourceShelter, 0))
+          detailCoast.push(1, reference)
+          detailBaseHeight.push(interpolate(sourceBaseHeight,0))
         }
       }
       for (let j = 0; j < subdivisions; j++) for (let k = 0; k < subdivisions - j; k++) {
@@ -196,43 +218,34 @@ export class Landscape {
       }
     }
     if (detailIndices.length) {
-      // Trace the refined surface, not the original coarse triangles, so the
-      // wet strip follows the same edge the ocean actually intersects.
-      for (let i = 0; i < detailIndices.length; i += 3) {
-        const points = [0, 1, 2].map((j) => {
-          const v = detailIndices[i + j] * 3
-          return { x: detailPositions[v], y: detailPositions[v + 1], z: detailPositions[v + 2] }
-        })
-        const land = points.find((point) => point.y > sea)
-        if (!land || points.every((point) => point.y > sea)) continue
-        const crossings: PointXZ[] = []
-        for (let j = 0; j < 3; j++) {
-          const a = points[j], b = points[(j + 1) % 3]
-          if ((a.y > sea) === (b.y > sea)) continue
-          const t = (sea - a.y) / (b.y - a.y)
-          crossings.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t })
-        }
-        if (crossings.length !== 2) continue
-        const midX = (crossings[0].x + crossings[1].x) * 0.5
-        const midZ = (crossings[0].z + crossings[1].z) * 0.5
-        const dx = this.terrain.renderedHeight(midX + 25, midZ) - this.terrain.renderedHeight(midX - 25, midZ)
-        const dz = this.terrain.renderedHeight(midX, midZ + 25) - this.terrain.renderedHeight(midX, midZ - 25)
-        const len = Math.hypot(dx, dz)
-        if (len > 0.01) this.addBank(bank, crossings[0], crossings[1], dx / len, dz / len, 55, sea, 0.9)
-      }
-      this.coastBank = this.finishBank(bank)
-      const detail = new THREE.BufferGeometry()
+      // Beach/wet-rock materials are shaded on the refined terrain itself;
+      // no raised, rectangular bank ribbon is placed over the waterline.
+      let detail = new THREE.BufferGeometry()
       detail.setAttribute('position', new THREE.Float32BufferAttribute(detailPositions, 3))
       detail.setAttribute('normal', new THREE.Float32BufferAttribute(detailNormals, 3))
       detail.setAttribute('uv', new THREE.Float32BufferAttribute(detailUvs, 2))
       detail.setAttribute('aSplat', new THREE.Float32BufferAttribute(detailSplat, 4))
       detail.setAttribute('aExtra', new THREE.Float32BufferAttribute(detailExtra, 2))
       detail.setAttribute('aForest', new THREE.Float32BufferAttribute(detailForest, 1))
+      detail.setAttribute('aIce', new THREE.Float32BufferAttribute(detailIce, 2))
+      detail.setAttribute('aShelter', new THREE.Float32BufferAttribute(detailShelter, 1))
+      detail.setAttribute('aCoast', new THREE.Float32BufferAttribute(detailCoast, 2))
+      detail.setAttribute('aBaseHeight', new THREE.Float32BufferAttribute(detailBaseHeight, 1))
       detail.setIndex(detailIndices)
+      // Adjacent refined source triangles duplicated their shared edge.
+      // Computing normals before welding made every patch a separate shaded
+      // face, which amplified relief into long streaks down coastal banks.
+      const welded = mergeVertices(detail,.01)
+      detail.dispose()
+      detail = welded
+      detail.computeVertexNormals()
       this.coastDetail = new THREE.Mesh(detail, this.terrain.material)
       this.coastDetail.receiveShadow = true
+      this.coastDetail.castShadow = true
+      this.coastDetail.customDepthMaterial = this.terrain.mesh.customDepthMaterial
       this.coastDetail.frustumCulled = false
       this.group.add(this.coastDetail)
+      this.terrain.setCoastReady(true)
     }
   }
 

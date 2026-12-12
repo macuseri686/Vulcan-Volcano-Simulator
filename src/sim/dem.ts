@@ -1,3 +1,6 @@
+import { shoreDistances } from './shoreField'
+import { smoothstep } from '../lib/noise'
+
 /**
  * Real-terrain registry.
  *
@@ -25,6 +28,7 @@ interface DemDetail {
 }
 
 let detail: DemDetail | null = null
+let coastal: { tile: DemTile; sea: number; distance: Float32Array } | null = null
 
 const REG = new Map<string, DemTile>()
 
@@ -85,6 +89,43 @@ export function demHeightClamped(id: string, x: number, z: number): number | nul
   const t = REG.get(id)
   if (!t) return null
   return sample(t, x, z, true)
+}
+
+/**
+ * Reconstruct only the coastal transition from a smoothed signed contour.
+ * Ocean DEM cells often jump from a 1m land plateau to -150m in one sample;
+ * sharpening/subdividing that raster only reproduces its staircase.
+ * This is an interpolated shore, not newly surveyed coastal geometry.
+ */
+export function coastalDemHeight(id: string, x: number, z: number, sea: number): number | null {
+  const t = REG.get(id)
+  if (!t) return null
+  if (coastal?.tile !== t || coastal.sea !== sea) {
+    const depth = new Float32Array(t.data.length)
+    for (let i = 0; i < depth.length; i++) {
+      const h = t.data[i] - t.offset - sea
+      depth[i] = h > 0 ? -1 : 1
+    }
+    const spacing = t.span / t.width
+    const distance = shoreDistances(depth, t.width, spacing)
+    // Two separable passes round raster corners without shifting long,
+    // straight coastlines. Smoothing the distance, not elevation, avoids
+    // moving the shore inland toward steep offshore bathymetry.
+    const rounded = boxBlur(boxBlur(distance, t.width, t.height, 2), t.width, t.height, 2)
+    coastal = { tile: t, sea, distance: rounded }
+  }
+  const fx = Math.max(0, Math.min(t.width - 1, (x / t.span + .5) * t.width - .5))
+  const fz = Math.max(0, Math.min(t.height - 1, (z / t.span + .5) * t.height - .5))
+  const ix = Math.floor(fx), iz = Math.floor(fz), tx = fx - ix, tz = fz - iz
+  const nx = Math.min(t.width - 1, ix + 1), nz = Math.min(t.height - 1, iz + 1)
+  const h = coastal.distance
+  const d = (h[iz * t.width + ix] * (1 - tx) + h[iz * t.width + nx] * tx) * (1 - tz) +
+    (h[nz * t.width + ix] * (1 - tx) + h[nz * t.width + nx] * tx) * tz
+  const original = sample(t, x, z, true)!
+  const extent = d < 0 ? 220 : 650
+  const blend = 1 - smoothstep(extent * .45, extent, Math.abs(d))
+  const slope = .045 + .275 * smoothstep(0, 350, d)
+  return original + (sea - d * slope - original) * blend
 }
 
 function boxBlur(src: Float32Array, width: number, height: number, radius: number) {

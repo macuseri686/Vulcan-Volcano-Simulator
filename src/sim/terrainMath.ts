@@ -4,7 +4,7 @@
  */
 import { fbm2, ridged2, smoothstep, warpedFbm2, clamp } from '../lib/noise'
 import type { EnvironmentDef, Params, VolcanoType } from './data'
-import { demDetail, demHeightClamped, demSpan, prepareDemDetail } from './dem'
+import { coastalDemHeight, demDetail, demHeightClamped, demSpan, prepareDemDetail } from './dem'
 import { craterSurveyLoaded, surveyedCraterHeight } from './craterSurvey'
 import { craterRotation } from './craterOrientation'
 import { depositionFraction } from './formation'
@@ -217,7 +217,7 @@ export function baseHeight(env: EnvironmentDef, x: number, z: number, rv: number
   const span = demSpan(env.id)
   if (!span) return proc
   prepareDemDetail(env.id)
-  let dem = demHeightClamped(env.id, x, z)
+  let dem = env.water ? coastalDemHeight(env.id, x, z, env.seaLevel) : demHeightClamped(env.id, x, z)
   if (dem === null) return proc
   const outer = span * 0.5
   const r = Math.hypot(x, z)
@@ -226,15 +226,18 @@ export function baseHeight(env: EnvironmentDef, x: number, z: number, rv: number
   // as a smooth clay model. It fades out where the mesh can no longer
   // resolve it. Survey-derived unsharp layers restore the actual ridgelines
   // and gullies instead of adding isotropic lumpiness.
+  // Do not reintroduce the original raster's coastal cliff with unsharp
+  // layers after reconstructing its smooth land/sea transition.
+  const coastDetail = env.water ? smoothstep(12, 130, Math.abs(dem - env.seaLevel)) : 1
   const sharp = demDetail(env.id, x, z)
   if (sharp) {
-    dem += sharp.fine * 0.35 * (1 - smoothstep(2500, 12000, r)) +
-      sharp.broad * 0.50 * (1 - smoothstep(15000, 33000, r))
+    dem += (sharp.fine * 0.35 * (1 - smoothstep(2500, 12000, r)) +
+      sharp.broad * 0.50 * (1 - smoothstep(15000, 33000, r))) * coastDetail
   }
   const rough =
     (fbm2(x * 0.0032, z * 0.0032, 3, 2.08, 0.5, 101) - 0.5) * 18 +
     (fbm2(x * 0.011, z * 0.011, 2, 2.1, 0.5, 103) - 0.5) * 5
-  const roughT = 1 - smoothstep(6000, 18000, r)
+  const roughT = (1 - smoothstep(6000, 18000, r)) * (.12 + .88 * coastDetail)
   if (r <= outer * 0.8) {
     const height = dem + rough * roughT
     return height

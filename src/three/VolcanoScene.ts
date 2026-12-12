@@ -256,6 +256,7 @@ export class VolcanoScene {
     this.scene.add(this.riftFractures.group)
 
     this.water = new Water(this.assets, this.terrain)
+    this.water.linkSky(this.skyRig.sky.material.uniforms)
     this.scene.add(this.water.mesh)
 
     this.plume = new Plume(this.assets)
@@ -782,6 +783,7 @@ export class VolcanoScene {
     this.callbacks.onProgress(0)
     this.resetFX()
     this.terrain.resetDeposits()
+    this.landscape.suspendCoast()
     this.gaugeLeverAt = this.time
     this.terrain.setBlastDamage(0)
     this.terrain.resetSnow()
@@ -1170,8 +1172,8 @@ export class VolcanoScene {
         this.riftFractures.build(this.env)
       }
       if (this.env.water) {
-        this.water.buildMask(this.env)
         this.landscape.rebuildCoast(this.env)
+        this.water.buildMask(this.env)
       }
       this.callbacks.onPhase('armed')
       window.setTimeout(() => this.terrain.ensureGrid(), 80)
@@ -1415,9 +1417,7 @@ export class VolcanoScene {
       // Start the wave at the approximate shoreline of an oceanic edifice;
       // otherwise a ring born at the vent remains hidden under a wide island
       // for most of the eruption.
-      const startRadius = this.env.id === 'ocean'
-        ? Math.max(1100, this.type.profile.radius * 0.7)
-        : 1100
+      const startRadius = this.water.waveStartRadius
       const radius = startRadius + this.waveT * 210
       const fade = (1 - smoothstep(34, 66, this.waveT)) * smoothstep(0, 1.6, this.waveT)
       this.water.setWave(0, 0, radius, this.waveStrength * fade)
@@ -1426,7 +1426,7 @@ export class VolcanoScene {
         this.water.setWave(0, 0, -1, 0)
       }
     }
-    this.water.update(this.time, this.skyRig.sunDir, this.skyRig.sun.color, this.camera)
+    this.water.update(this.time, this.skyRig.sunDir, this.skyRig.sun.color, this.camera, this.windDir)
     this.clouds.update(this.time, this.camera, this.skyRig.sunDir, this.skyRig.sun.color, this.dimCurrent)
     this.clouds.setLighting(daylight, this.weather.kind === 'storm' ? .75 : 0, this.weather.flash,
       this.skyRig.cloudAmbientColor, solar.twilight)
@@ -1445,6 +1445,7 @@ export class VolcanoScene {
       this.scene.fog.density = base * (1 + this.dimCurrent * 0.55) * this.atmosphereDensity
       this.scene.fog.color.copy(this.skyRig.horizonColor)
       this.clouds.setHorizon(this.scene.fog.color)
+      this.water.setFog(this.scene.fog)
     }
 
     const au = this.post.atmosphere.uniforms

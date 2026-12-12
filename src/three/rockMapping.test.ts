@@ -6,9 +6,22 @@ import {
 } from './rockMapping'
 
 describe('matched photographic rock relief', () => {
+  it('randomizes patches with stable mip gradients at landscape scale', () => {
+    expect(ROCK_FRAME_GLSL).toContain('textureGrad(source')
+    expect(ROCK_FRAME_GLSL).toContain('floor(uv)')
+    expect(ROCK_ALBEDO_GLSL).toContain('triScale = 280.0')
+    expect(ROCK_ALBEDO_GLSL).not.toMatch(/\+\s*warp/)
+  })
+  it('provides matched side projections for non-rock photos and their normals too', () => {
+    expect(ROCK_FRAME_GLSL).toContain('terrainPhoto(sampler2D source')
+    expect(ROCK_FRAME_GLSL).toContain('world.zy/scale')
+    expect(ROCK_FRAME_GLSL).toContain('world.xz/scale')
+    expect(ROCK_FRAME_GLSL).toContain('world.xy/scale')
+    expect(ROCK_FRAME_GLSL).toContain('terrainPhotoNormal(sampler2D source')
+  })
   it('samples both albedo layers and their normals at the same projected coordinates', () => {
-    const albedoUVs = [...ROCK_ALBEDO_GLSL.matchAll(/texture2D\(tRock, (\w+)\)/g)].map(m => m[1])
-    const normalUVs = [...ROCK_NORMAL_GLSL.matchAll(/texture2D\(normalMap, (\w+)\)/g)].map(m => m[1])
+    const albedoUVs = [...ROCK_ALBEDO_GLSL.matchAll(/rockSample\(tRock, (\w+)\)/g)].map(m => m[1])
+    const normalUVs = [...ROCK_NORMAL_GLSL.matchAll(/rockSample\(normalMap, (\w+)\)/g)].map(m => m[1])
     expect(albedoUVs).toHaveLength(6)
     expect(normalUVs).toEqual(albedoUVs)
     expect(new Set(albedoUVs).size).toBe(6)

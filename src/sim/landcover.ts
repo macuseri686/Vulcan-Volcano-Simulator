@@ -9,6 +9,22 @@ export interface CoverTile {
 
 const tiles = new Map<string, CoverTile>()
 
+export function coverVegetation(cover: number) {
+  return cover === 10 || cover === 95 ? 0.78
+    : cover === 20 ? 0.43 : cover === 30 || cover === 40 || cover === 90 ? 0.55 : 0
+}
+
+/** Full-resolution surface fractions, independent of radial mesh vertices. */
+export function surfaceCoverPixels(data: Uint8Array) {
+  const pixels = new Uint8Array(data.length * 4)
+  for (let i = 0; i < data.length; i++) {
+    pixels[i * 4] = data[i] === 10 || data[i] === 95 ? 255 : 0
+    pixels[i * 4 + 1] = Math.round(coverVegetation(data[i]) * 255)
+    pixels[i * 4 + 3] = 255
+  }
+  return pixels
+}
+
 export function getLandCoverTile(id: string): CoverTile | undefined {
   return tiles.get(id)
 }
@@ -43,8 +59,7 @@ export function vegetationWeightAt(id: string, x: number, z: number): number | n
   const at = (a: number, b: number) => {
     const cover = tile.data[Math.max(0, Math.min(tile.height - 1, b)) * tile.width +
       Math.max(0, Math.min(tile.width - 1, a))]
-    return cover === 10 || cover === 95 ? 0.78
-      : cover === 20 ? 0.43 : cover === 30 || cover === 40 || cover === 90 ? 0.55 : 0
+    return coverVegetation(cover)
   }
   return (at(ix, iz) * (1 - tx) + at(ix + 1, iz) * tx) * (1 - tz) +
     (at(ix, iz + 1) * (1 - tx) + at(ix + 1, iz + 1) * tx) * tz

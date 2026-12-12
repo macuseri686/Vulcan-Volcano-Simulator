@@ -3,6 +3,7 @@ dist/
 .qa/
 .vite/
 scripts/.dem-cache/
+scripts/.asset-cache/
 __pycache__/
 *.pyc
 *.log

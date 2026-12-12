@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { landCoverAt, registerLandCover, vegetationWeightAt } from './landcover'
+import { landCoverAt, registerLandCover, vegetationWeightAt, surfaceCoverPixels } from './landcover'
 
 describe('surveyed land cover', () => {
+  it('preserves full-resolution vegetation separately from tree canopy', () => {
+    const mask = surfaceCoverPixels(new Uint8Array([10,30,60,80]))
+    expect(Array.from(mask)).toEqual([255,199,0,255,0,140,0,255,0,0,0,255,0,0,0,255])
+  })
   it('blends material fractions continuously across categorical pixel boundaries', () => {
     registerLandCover('blend-tile', {
       width: 2, height: 2, span: 200,

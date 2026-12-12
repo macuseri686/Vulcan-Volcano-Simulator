@@ -128,3 +128,29 @@ export const GLSL_NOISE = /* glsl */ `
     return s;
   }
 `
+
+/** Rotated gradient fBm for broad ground/cover fields. Unlike value noise,
+ * lattice points do not become flat, square landscape-sized colour patches.
+ */
+export const GLSL_LAND_NOISE = /* glsl */ `
+  vec2 landGradient(vec2 p) {
+    vec2 g = vec2(vhash(p + 17.3), vhash(p + 91.7)) * 2.0 - 1.0;
+    return g * inversesqrt(max(dot(g,g), 0.0001));
+  }
+  float landNoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f*f*f*(f*(f*6.0-15.0)+10.0);
+    float a=dot(landGradient(i),f);
+    float b=dot(landGradient(i+vec2(1.0,0.0)),f-vec2(1.0,0.0));
+    float c=dot(landGradient(i+vec2(0.0,1.0)),f-vec2(0.0,1.0));
+    float d=dot(landGradient(i+vec2(1.0)),f-vec2(1.0));
+    return clamp(0.5+mix(mix(a,b,u.x),mix(c,d,u.x),u.y)*0.85,0.0,1.0);
+  }
+  float landFbm(vec2 p) {
+    mat2 r=mat2(0.8,-0.6,0.6,0.8);
+    float a=landNoise(p);
+    float b=landNoise(r*p*2.07+vec2(17.3,41.7));
+    float c=landNoise(r*r*p*4.31+vec2(63.7,11.2));
+    return a*0.57+b*0.29+c*0.14;
+  }
+`

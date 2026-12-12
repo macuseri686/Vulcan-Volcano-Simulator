@@ -12,7 +12,7 @@ import {
 } from '../sim/terrainMath'
 import { clamp, fbm2, GLSL_NOISE, smoothstep } from '../lib/noise'
 import { monotoneHermite } from '../lib/interpolation'
-import { getLandCoverTile, landCoverAt, vegetationWeightAt } from '../sim/landcover'
+import { getLandCoverTile, landCoverAt, vegetationWeightAt, surfaceCoverPixels } from '../sim/landcover'
 import type { AssetLibrary } from './textures'
 import type { GroundTriangle } from './drape'
 import { makeSnowTexture } from './snowTexture'
@@ -27,6 +27,9 @@ import { formationRockCover } from './formationCover'
 import { DRY_TERRAIN_BLEND_GLSL } from './terrainBlend'
 import { LavaRockFootprint } from './lavaRockFootprint'
 import { TERRAIN_RINGS as RINGS, TERRAIN_SEGMENTS as SEGMENTS, terrainRingRadius, terrainRingIndex } from './terrainLayout'
+import { COAST_BAND, COAST_RADIUS, coastalSurfaceHeight } from '../sim/coastalSurface'
+import { GLSL_LAND_NOISE } from '../lib/noise'
+import { BEACH_BLEND_GLSL } from './beachBlend'
 
 const VERT_COUNT = (RINGS + 1) * SEGMENTS
 const UV_SCALE = 1150
@@ -60,6 +63,14 @@ export class Terrain {
   private forestFullUpload = true
   private shader: any = null
   private coverMask = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat)
+  private coastReady = false
+  private coastDepth: THREE.MeshDepthMaterial | null = null
+  private coastReadyUniform = { value: 0 }
+  private coastSeaUniform = { value: 0 }
+  private shoreUniforms: Record<string, THREE.IUniform> = {
+    tShoreField: { value: null }, uShoreExtent: { value: 34000 },
+    uShoreTexel: { value: 1 / 1024 }, uShoreTime: { value: 0 }, uHasShore: { value: 0 },
+  }
   private coverSpan = 1
   private hasCoverMask = false
   private uniforms: Record<string, THREE.IUniform> = {}
@@ -175,24 +186,26 @@ export class Terrain {
     this.geometry.setAttribute('position', new THREE.BufferAttribute(this.positions, 3))
     this.geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
     this.geometry.setAttribute('aSplat', new THREE.BufferAttribute(splat, 4))
+    this.geometry.setAttribute('aCoast', new THREE.BufferAttribute(new Float32Array(VERT_COUNT * 2), 2))
     this.geometry.setAttribute('aExtra', new THREE.BufferAttribute(extra, 2))
     this.geometry.setAttribute('aShelter', new THREE.BufferAttribute(shelter, 1))
     this.geometry.setAttribute('aForest', new THREE.BufferAttribute(forest, 1))
     this.geometry.setAttribute('aIce', new THREE.BufferAttribute(ice, 2))
+    this.geometry.setAttribute('aBaseHeight', new THREE.BufferAttribute(this.baseY, 1))
     this.geometry.setIndex(indices)
     this.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), WORLD_RADIUS * 1.5)
 
     const tex = assets.textures
     // Keep the aerial detail texture available for the offline fallback.
-    // The surface itself now uses the matching rock normal, triplanar and
-    // at multiple world scales, rather than stretching this map over walls.
+    // The terrain surface uses the cooled-basalt photogrammetry set, sampled
+    // triplanar at multiple world scales rather than stretched over walls.
     tex.detail.normal.repeat.set(1.0, 1.0)
     tex.detail.normal.needsUpdate = true
 
     this.material = new THREE.MeshStandardMaterial({
-      map: tex.rock.albedo,
-      normalMap: tex.rock.normal,
-      normalScale: new THREE.Vector2(0.72, 0.72),
+      map: tex.lava.albedo,
+      normalMap: tex.lava.normal ?? tex.rock.normal,
+      normalScale: new THREE.Vector2(0.82, 0.82),
       bumpMap: null,
       bumpScale: 0,
       roughness: 0.96,
@@ -202,8 +215,8 @@ export class Terrain {
     this.material.map!.repeat.set(1, 1)
 
     this.material.onBeforeCompile = (shader) => {
-      shader.uniforms.tRock = { value: tex.rock.albedo }
-      shader.uniforms.tBasalt = { value: tex.basalt.albedo }
+      shader.uniforms.tRock = { value: tex.lava.albedo }
+      shader.uniforms.tLavaPacked = { value: tex.lava.packed ?? tex.rock.normal }
       shader.uniforms.tAsh = { value: tex.ash.albedo }
       shader.uniforms.tSnow = { value: makeSnowTexture() }
       shader.uniforms.tGrass = { value: tex.grass.albedo }
@@ -220,7 +233,11 @@ export class Terrain {
       shader.uniforms.uHasCover = { value: this.hasCoverMask ? 1 : 0 }
       shader.uniforms.uSeaLevel = { value: this.env?.seaLevel ?? 0 }
       shader.uniforms.uHasOcean = { value: this.env?.water ? 1 : 0 }
+      shader.uniforms.uCoastSand = { value: this.env?.sand ?? 0 }
+      shader.uniforms.uCoastReady = this.coastReadyUniform
       shader.uniforms.tSand = { value: tex.sand.albedo }
+      shader.uniforms.tSandNormal = { value: tex.sand.normal }
+      Object.assign(shader.uniforms, this.shoreUniforms)
       shader.uniforms.tMacro = { value: tex.detail.albedo }
       shader.uniforms.uAsh = { value: 0 }
       shader.uniforms.uHeat = { value: 0 }
@@ -238,15 +255,19 @@ export class Terrain {
           '#include <common>',
           `#include <common>
           attribute vec4 aSplat;
+          attribute float aBaseHeight;
+          varying float vEdificeHeight;
           attribute vec2 aExtra;
           attribute float aShelter;
           attribute float aForest;
           attribute vec2 aIce;
+          attribute vec2 aCoast;
           varying vec4 vSplat;
           varying vec2 vExtra;
           varying float vShelter;
           varying float vForest;
           varying vec2 vIce;
+          varying vec2 vCoast;
           varying float vSlope;
           varying float vElev;
           varying vec3 vTerrainPos;
@@ -260,11 +281,13 @@ export class Terrain {
         .replace(
           '#include <begin_vertex>',
           `#include <begin_vertex>
+          vEdificeHeight = abs(position.y-aBaseHeight);
           vSplat = aSplat;
           vExtra = aExtra;
           vShelter = aShelter;
           vForest = aForest;
-          vIce = aIce;
+           vIce = aIce;
+           vCoast = aCoast;
           vElev = position.y;
           vTerrainPos = position;
           vTerrainNormal = normalize(objectNormal);`,
@@ -279,12 +302,14 @@ export class Terrain {
           varying float vShelter;
           varying float vForest;
           varying vec2 vIce;
+          varying vec2 vCoast;
           varying float vSlope;
           varying float vElev;
           varying vec3 vTerrainPos;
           varying vec3 vTerrainNormal;
           uniform sampler2D tRock;
-          uniform sampler2D tBasalt;
+          varying float vEdificeHeight;
+          uniform sampler2D tLavaPacked;
           uniform sampler2D tAsh;
           uniform sampler2D tSnow;
           uniform sampler2D tGrass;
@@ -301,7 +326,12 @@ export class Terrain {
           uniform float uHasCover;
           uniform float uSeaLevel;
           uniform float uHasOcean;
+          uniform float uCoastSand;
+          uniform float uCoastReady;
           uniform sampler2D tSand;
+          uniform sampler2D tSandNormal;
+          uniform sampler2D tShoreField;
+          uniform float uShoreExtent, uShoreTexel, uShoreTime, uHasShore;
           uniform sampler2D tMacro;
           uniform float uAsh;
           uniform float uHeat;
@@ -312,6 +342,8 @@ export class Terrain {
           uniform float uSnowSettlement;
           uniform float uMouthCleared;
           ${GLSL_NOISE}
+          ${GLSL_LAND_NOISE}
+          ${BEACH_BLEND_GLSL}
           ${ROCK_FRAME_GLSL}
           ${DRY_TERRAIN_BLEND_GLSL}
 
@@ -367,12 +399,26 @@ export class Terrain {
           '#include <map_fragment>',
           `
           vec2 baseUv = vMapUv;
+          // Evaluate derivatives before coastal cutouts discard helper lanes.
+          vec3 surfaceCross = cross(dFdx(vTerrainPos),dFdy(vTerrainPos));
+          float surfaceLength = length(surfaceCross);
+          vec3 projectionNormal = surfaceLength > 1e-8
+            ? surfaceCross/max(surfaceLength,1e-8) : normalize(vTerrainNormal);
+          projectionNormal *= dot(projectionNormal,vTerrainNormal)<0.0 ? -1.0 : 1.0;
+          if (vCoast.x > 0.5 && length(vTerrainPos.xz) >= ${COAST_RADIUS.toFixed(1)}) discard;
+          // Replace the coarse mesh in a bounded coastal band, not another
+          // raised decorative strip laid over its straight triangle edges.
+          if (uCoastReady > 0.5 && length(vTerrainPos.xz) < ${COAST_RADIUS.toFixed(1)}) {
+            float reference = vCoast.x > 0.5 ? vCoast.y : vElev;
+            bool inCoast = abs(reference - uSeaLevel) < ${COAST_BAND.toFixed(1)};
+            if ((vCoast.x < 0.5 && inCoast) || (vCoast.x > 0.5 && !inCoast)) discard;
+          }
           float groundDistance = length(cameraPosition - vTerrainPos);
           vec2 coverUv = baseUv * (1150.0 / uCoverSpan) + 0.5;
           float inCover = step(0.0, coverUv.x) * step(coverUv.x, 1.0) *
             step(0.0, coverUv.y) * step(coverUv.y, 1.0);
-          vec2 coverWarp = (vec2(vnoise(vTerrainPos.xz*.018+7.1),
-            vnoise(vTerrainPos.xz*.016-13.2))-.5)*35.0/uCoverSpan;
+          vec2 coverWarp = (vec2(landFbm(vTerrainPos.xz*.007+7.1),
+            landFbm(vTerrainPos.xz*.008-13.2))-.5)*uCoverTexel*2.4;
           float forestCover = filteredForestCover(coverUv+coverWarp) * inCover * uHasCover;
           vec2 warp = vec2(
             vnoise(vTerrainPos.xz * 0.0013 + vec2(3.1, 8.7)),
@@ -383,14 +429,29 @@ export class Terrain {
           // smears vertically on the steep cone flanks, which is the single
           // biggest "painted drapery" tell; the triplanar blend keeps the
           // stone granularity square on walls, spurs and crater rims.
-          vec3 tn = abs(normalize(vTerrainNormal));
-          tn = pow(tn, vec3(3.0));
+          // The interpolated DEM normal can stay nearly horizontal across a
+          // newly refined coastal wall. Project against the rendered triangle
+          // itself, otherwise its top-down photograph stretches down the bank.
+          // Never admit a near-tangential projection. Even a small weight
+          // from that axis can paint long streaks over an otherwise good face.
+          vec3 tn = max(abs(projectionNormal)-vec3(.5),vec3(0.0));
+          tn = pow(tn, vec3(2.0));
           tn /= max(tn.x + tn.y + tn.z, 1e-4);
           ${ROCK_ALBEDO_GLSL}
-          vec3 cAsh  = texture2D(tAsh,  tuv * 5.0).rgb;
+          // Cooled-lava scalar data arrives packed from one sampled texture:
+          // R = roughness, G = ambient occlusion, B = displacement height.
+          vec3 cLavaPack = rockSample(tLavaPacked, triUvX).rgb * tn.x +
+            rockSample(tLavaPacked, triUvY).rgb * tn.y + rockSample(tLavaPacked, triUvZ).rgb * tn.z;
+          float cLavaRough = cLavaPack.r;
+          float cLavaAO = cLavaPack.g;
+          float cLavaHeight = cLavaPack.b;
+          vec3 rockPhoto = mix(cRock, cRockB, ${ROCK_LAYER_BLEND.toFixed(9)});
+          vec3 cAsh  = terrainPhoto(tAsh,vTerrainPos,230.0,tn);
           vec3 cSnow = vec3(0.5);
-          vec3 cGrass= texture2D(tGrass,tuv * 6.0).rgb;
-          vec3 cSand = texture2D(tSand, tuv * 10.0).rgb;
+          vec2 grassUv = vTerrainPos.xz / 12.0 + warp * .1;
+          vec2 sandUv = vTerrainPos.xz / 18.0 + warp * .1;
+          vec3 cGrass= terrainPhoto(tGrass,vTerrainPos,12.0,tn);
+          vec3 cSand = terrainPhoto(tSand,vTerrainPos,18.0,tn);
           // Two differently oriented, incommensurate scales prevent a single
           // photograph's features from repeating in a visible grid.
           mat2 turn = mat2(0.73, -0.68, 0.68, 0.73);
@@ -398,17 +459,15 @@ export class Terrain {
             cSnow = snowSample(tuv * 7.0);
             cSnow = mix(cSnow, texture2D(tSnow, turn * tuv * 4.37 + 0.31).rgb, 0.25);
           }
-          cGrass = mix(cGrass, texture2D(tGrass, turn * tuv * 3.71 + 0.53).rgb, 0.42);
-          cSand = mix(cSand, texture2D(tSand, turn * tuv * 6.17 + 0.23).rgb, 0.36);
           // These samples arrive linear-decoded, so their mid-grey sits near
           // 0.1 and every smoothstep above it would stay shut. Renormalise to
           // a usable 0..1 range before using them as masks.
           // Broad masks must not magnify the square edges/tonal patches of
           // a photographed tile into landscape-sized material blocks.
-          float macro = vfbm(vTerrainPos.xz * 0.0007 + 3.0);
-          float macro2 = vfbm(vTerrainPos.xz * 0.0024 + 13.0);
-          float macro3 = vfbm(vTerrainPos.xz * 0.0073 + 41.0);
-          float grain = texture2D(tMacro, tuv * 9.0 + 7.0).r;
+          float macro = landFbm(vTerrainPos.xz * 0.0007 + 3.0);
+          float macro2 = landFbm(vTerrainPos.xz * 0.0024 + 13.0);
+          float macro3 = landFbm(vTerrainPos.xz * 0.0073 + 41.0);
+          float grain = terrainPhoto(tMacro,vTerrainPos,128.0,tn).r;
 
           float nearV = smoothstep(6.0, 0.25, vExtra.y);
           float heat = uHeat * smoothstep(4.5, 0.15, vExtra.y);
@@ -416,7 +475,34 @@ export class Terrain {
           float ablationIce = surveyedIce * (1.0 - smoothstep(1700.0, 2800.0, vElev));
 
           vec4 w = vSplat;
+          // Read surveyed vegetation per fragment, not interpolated between
+          // sparse radial vertices. Clearing remains tied to actual uplift.
+          if (uHasCover*inCover > .5) {
+            float observed = texture2D(tCoverMask,clamp(coverUv+coverWarp,0.0,1.0)).g;
+            float boundary = landFbm(vTerrainPos.xz*.024+31.7)-.5;
+            observed = clamp(observed+boundary*.32*4.0*observed*(1.0-observed),0.0,.9);
+            float vegetation = observed * smoothstep(.34,.78,normalize(vTerrainNormal).y) *
+              (1.0-smoothstep(10.0,650.0,vEdificeHeight)) * smoothstep(10.0,35.0,vElev-uSeaLevel);
+            w.x += w.w;
+            w.w = min(vegetation, max(0.0,w.x));
+            w.x -= w.w;
+          }
           float sandW = vExtra.x;
+          vec2 shoreUV = (vTerrainPos.xz/(uShoreExtent*2.0)+.5)*(1.0-uShoreTexel)+uShoreTexel*.5;
+          float distanceFromSea = 100000.0;
+          float beachCoverage = 0.0;
+          if(uHasOcean>.5 && uHasShore>.5) {
+            distanceFromSea = texture2D(tShoreField,clamp(shoreUV,0.001,0.999)).a;
+            vec2 edgeP = mat2(.8,-.6,.6,.8)*vTerrainPos.xz;
+            float edgeShift = (landFbm(edgeP*.012+17.3)-.5)*48.0 +
+              (landNoise(edgeP*.055-31.7)-.5)*12.0;
+            beachCoverage = coastalSandCoverage(-distanceFromSea,normalize(vTerrainNormal).y,edgeShift)*uCoastSand;
+            // Reclaim the vertex-baked sand, then evaluate its replacement
+            // per pixel. Neither material border follows coarse mesh cells.
+            w.x += sandW;
+            sandW = beachCoverage*.85;
+            w *= 1.0-sandW;
+          }
 
           // fresh ash blanket, thickest near the edifice
           float deposit = uAsh * (0.16 + 0.5 * nearV);
@@ -516,7 +602,7 @@ export class Terrain {
           // they are used as luminance detail over an authored volcanic
           // palette instead of as absolute albedo. That is the difference
           // between "regolith" and "a sand pit".
-          float lumRock = dot(mix(cRock, cRockB, ${ROCK_LAYER_BLEND.toFixed(9)}), vec3(0.32, 0.5, 0.18)) * 112.0;
+          float lumRock = dot(rockPhoto, vec3(0.32, 0.5, 0.18)) * 112.0;
           lumRock = clamp(lumRock, 0.35, 1.95);
           float lumGrass = clamp(dot(cGrass, vec3(0.32, 0.5, 0.18)) * 8.5, 0.4, 1.6);
           float lumAsh = clamp(dot(cAsh, vec3(0.32, 0.5, 0.18)) * 3.1, 0.6, 1.5);
@@ -531,6 +617,20 @@ export class Terrain {
           rockCol *= 0.62 + lumRock * 0.56;
 
           cRock = rockCol;
+
+          // Bare ground and emplaced flows take the cooled-basalt photograph;
+          // grass, ash, snow and sand keep their authored surfaces. The photo
+          // is lifted into the same exposure range as the palette so it adds
+          // real fracture colour instead of turning the ground black.
+          float lavaGround = clamp(w.x + lavaStone, 0.0, 1.0);
+          vec3 lavaCol = rockPhoto * vec3(3.0, 2.7, 2.4);
+          lavaCol *= 0.86 + lumRock * 0.18;
+          lavaCol *= mix(1.0, cLavaAO, 0.55);
+          // Landscape-scale weathering is independent of the photo's tiles.
+          float lavaWeather = landFbm(vTerrainPos.xz*.0008+warp*2.0+71.3);
+          lavaCol *= mix(vec3(.64,.70,.78),vec3(1.28,1.12,.92),lavaWeather);
+          lavaCol = mix(lavaCol, rockCol, mix(.26,.55,smoothstep(500.0,6000.0,groundDistance)));
+          cRock = mix(rockCol, lavaCol, lavaGround);
 
           // pale grey tephra, with a faint warm cast from local oxidation
           cAsh = vec3(0.198, 0.190, 0.178) * (0.82 + lumAsh * 0.32);
@@ -591,8 +691,8 @@ export class Terrain {
           // ground is a quilt of old lava, oxidised scoria, tephra fans and
           // surviving tundra. Two large-scale fields break the plain up
           // without reintroducing tiling.
-          float patchA = vfbm(vTerrainPos.xz * 0.002 + 5.0);
-          float patchB = vfbm(vTerrainPos.xz * 0.0042 + 9.0);
+          float patchA = landFbm(vTerrainPos.xz * 0.002 + 5.0);
+          float patchB = landFbm(vTerrainPos.xz * 0.0042 + 9.0);
           float oldLava = smoothstep(0.52, 0.88, patchA) * (1.0 - forestCover * w.w);
           float scoria = smoothstep(0.6, 0.94, patchB) * (1.0 - forestCover * w.w);
           col = mix(col, col * vec3(0.52, 0.52, 0.56) + vec3(0.004), oldLava * 0.42);
@@ -616,12 +716,16 @@ export class Terrain {
           // Damp foreshore and sediment at the ocean's landward edge.
           // The broad elevation fade avoids a hard, perfectly level stripe.
           float coastHeight = vElev - uSeaLevel;
-          float coastBand = uHasOcean * smoothstep(-3.0, 4.0, coastHeight) *
-            (1.0 - smoothstep(12.0, 80.0 + macro2 * 35.0, coastHeight)) *
-            smoothstep(0.42, 0.9, vSlope);
-          vec3 shoreGround = mix(vec3(0.055, 0.061, 0.049), vec3(0.20, 0.18, 0.135), macro2);
-          shoreGround *= 0.8 + lumSand * 0.35;
-          col = mix(col, shoreGround, coastBand * (1.0 - w.z) * 0.8);
+          float beach = beachCoverage * (1.0-w.z) * (1.0-lavaStone);
+          float coastWet = 0.0;
+          if (uHasOcean > .5 && uHasShore > .5 && coastHeight < 18.0) {
+            float wash = max(0.0,sin(distanceFromSea*.075+uShoreTime*1.15));
+            coastWet = (1.0-smoothstep(0.15,1.4+wash*1.8,coastHeight)) *
+              smoothstep(-8.0,-1.0,coastHeight) * uHasOcean * (1.0-w.z);
+          }
+          vec3 beachColor = mix(vec3(.17,.155,.13),vec3(.30,.27,.21),macro2) * (0.72+lumSand*.38);
+          col = mix(col,beachColor,beach*.65);
+          col *= 1.0-coastWet*.38;
           // The existing Denali valley surface IS the glacier in the DEM.
           // Reveal weathered ice only on its mapped footprint; moraine strips
           // classified as bare ground stay rock, and upper firn stays snow.
@@ -652,8 +756,28 @@ export class Terrain {
             // blocks. Sharpness comes from the DEM and the fracture normals.
             vec3 geometric = smoothGround;
             ${ROCK_NORMAL_GLSL}
+            // The displacement layer supplies a second, coarser relief pass so
+            // lava is not only a normal-mapped colour wash. Restrict it to the
+            // near ground to avoid shimmering at survey distance.
+            float lavaRelief = lavaGround * (1.0 - smoothstep(260.0, 1800.0, groundDistance));
+            if (lavaRelief > 0.01) {
+              vec2 bumpUv = tn.y >= tn.x && tn.y >= tn.z ? triUvY :
+                (tn.x >= tn.z ? triUvX : triUvZ);
+              vec2 bumpTexel = vec2(1.0 / 1024.0);
+              float h0 = rockSample(tLavaPacked, bumpUv).b;
+              float hx = rockSample(tLavaPacked, bumpUv + vec2(bumpTexel.x, 0.0)).b;
+              float hy = rockSample(tLavaPacked, bumpUv + vec2(0.0, bumpTexel.y)).b;
+              vec3 bumpSample = normalize(vec3((h0 - hx) * 7.0, (h0 - hy) * 7.0, 1.0));
+              vec3 bumpWorld = projectedRockNormal(bumpSample * 0.5 + 0.5, bumpUv, geometric, vTerrainPos, vec2(1.0));
+              rockN = normalize(mix(rockN, bumpWorld, lavaRelief * 0.24));
+            }
             float exposedRock = clamp(w.x + w.y * 0.35, 0.0, 1.0);
             normal = normalize(mat3(viewMatrix) * normalize(mix(geometric, rockN, exposedRock)));
+            float sandRelief = max(beach,sandW) * (1.0-smoothstep(350.0,1500.0,groundDistance));
+            if(sandRelief>.01) {
+              vec3 sandN = terrainPhotoNormal(tSandNormal,vTerrainPos,18.0,tn,geometric,vec2(.28));
+              normal = normalize(mix(normal,mat3(viewMatrix)*sandN,sandRelief));
+            }
             if (livingForest > 0.005 && groundDistance < 900.0) {
               vec3 floorN = texture2D(tForestNormal, floorUv).xyz * 2.0 - 1.0;
               floorN.xy *= 0.45;
@@ -685,17 +809,36 @@ export class Terrain {
           // per-texel roughness from the baked splat weights.
           roughnessFactor = mix(roughnessFactor, 0.85, clamp(w.z * 1.15, 0.0, 1.0));
           roughnessFactor = mix(roughnessFactor, 0.86, clamp(w.y * 0.9, 0.0, 1.0));
+          roughnessFactor = mix(roughnessFactor, mix(0.82, 0.97, cLavaRough), lavaGround * 0.8);
+          roughnessFactor = mix(roughnessFactor,0.24,coastWet*.85);
           roughnessFactor = mix(roughnessFactor, 0.64, ablationIce);`,
         )
     }
 
     this.mesh = new THREE.Mesh(this.geometry, this.material)
     this.mesh.castShadow = true
+    this.coastDepth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
+    this.coastDepth.onBeforeCompile = shader => {
+      shader.uniforms.uCoastReady = this.coastReadyUniform
+      shader.uniforms.uCoastSea = this.coastSeaUniform
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute vec2 aCoast;\nvarying vec4 vCoastDepth;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCoastDepth=vec4(position.xz,aCoast.x,aCoast.x>.5?aCoast.y:position.y);')
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>', '#include <common>\nvarying vec4 vCoastDepth;\nuniform float uCoastReady,uCoastSea;')
+        .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+          if(uCoastReady>.5) {
+            bool inside=length(vCoastDepth.xy)<${COAST_RADIUS.toFixed(1)} && abs(vCoastDepth.w-uCoastSea)<${COAST_BAND.toFixed(1)};
+            if((vCoastDepth.z<.5 && inside)||(vCoastDepth.z>.5 && !inside)) discard;
+          }`)
+    }
+    this.mesh.customDepthMaterial = this.coastDepth
     this.mesh.receiveShadow = true
     this.mesh.frustumCulled = false
   }
 
   build(env: EnvironmentDef, type: VolcanoType, params: Params) {
+    this.setCoastReady(false)
     this.lavaRock.fill(0)
     this.lavaFootprint.clear(type.profile.radius * (type.id === 'fissure' ? 2 : 1.1))
     this.lavaHeatMap.clear(WORLD_RADIUS)
@@ -705,6 +848,7 @@ export class Terrain {
     this.revisionCount++
     this.blastField = null
     this.env = env
+    this.coastSeaUniform.value = env.seaLevel
     this.type = type
     this.params = params
     const rotation = craterRotation(env, type)
@@ -714,18 +858,20 @@ export class Terrain {
     const rv = type.profile.radius
     this.grid = null
     const tile = getLandCoverTile(env.id)
-    const mask = tile ? Uint8Array.from(tile.data, (value) => value === 10 || value === 95 ? 255 : 0) : new Uint8Array([0])
+    const mask = surfaceCoverPixels(tile?.data ?? new Uint8Array([0]))
     this.coverMask.dispose()
-    this.coverMask = new THREE.DataTexture(mask, tile?.width ?? 1, tile?.height ?? 1, THREE.RedFormat)
+    this.coverMask = new THREE.DataTexture(mask, tile?.width ?? 1, tile?.height ?? 1, THREE.RGBAFormat)
     this.coverMask.magFilter = THREE.LinearFilter
     this.coverMask.minFilter = THREE.LinearMipmapLinearFilter
     this.coverMask.generateMipmaps = true
     this.coverMask.needsUpdate = true
     this.coverSpan = tile?.span ?? 1
     this.hasCoverMask = !!tile
+    this.geometry.getAttribute('aBaseHeight').needsUpdate = true
     if (this.uniforms.uSeaLevel) {
       this.uniforms.uSeaLevel.value = env.seaLevel
       this.uniforms.uHasOcean.value = env.water ? 1 : 0
+      this.uniforms.uCoastSand.value = env.sand
     }
     if (this.uniforms.uVentRadius) this.uniforms.uVentRadius.value = type.profile.crater / 1000
     if (this.uniforms.uSnowLine) this.uniforms.uSnowLine.value = params.snowLine
@@ -1463,8 +1609,8 @@ export class Terrain {
       if (env.sand > 0.01 && y > sea - 4) {
         sand =
           env.sand *
-          smoothstep(sea + 210, sea + 4, y) *
-          smoothstep(0.42, 0.86, ny) *
+          smoothstep(sea + 12 + (n - .5) * 6, sea + 1, y) *
+          smoothstep(0.78, 0.98, ny) *
           (0.55 + 0.45 * n)
       }
 
@@ -1566,7 +1712,26 @@ export class Terrain {
    * flows to hug coarse terrain without floating above it or disappearing.
    */
   renderedHeight(x: number, z: number) {
-    return this.renderedSample(x, z)
+    const coarse = this.renderedSample(x, z)
+    return this.coastReady ? this.coastHeight(x, z, coarse) : coarse
+  }
+
+  setCoastReady(ready: boolean) {
+    this.coastReady = ready
+    this.coastReadyUniform.value = ready ? 1 : 0
+    if (this.uniforms.uCoastReady) this.uniforms.uCoastReady.value = ready ? 1 : 0
+  }
+
+  linkShore(uniforms: Record<string, THREE.IUniform>) {
+    this.shoreUniforms = { ...uniforms, uHasShore: { value: 1 } }
+    Object.assign(this.uniforms, this.shoreUniforms)
+  }
+
+  coastHeight(x: number, z: number, coarse: number) {
+    if (!this.env?.water || Math.abs(coarse - this.env.seaLevel) >= COAST_BAND || Math.hypot(x, z) >= COAST_RADIUS) return coarse
+    const detailed = this.analyticProgress(x, z) + this.scarHeight(x, z) +
+      (this.depositFade(this.progress) > .001 ? this.depositHeight(x, z) * this.depositFade(this.progress) : 0)
+    return coastalSurfaceHeight(coarse, detailed, this.env.seaLevel, Math.hypot(x, z))
   }
 
   /** Same triangle interpolation as the visible material, for detailed trees. */
@@ -1654,5 +1819,6 @@ export class Terrain {
     this.coverMask.dispose()
     this.geometry.dispose()
     this.material.dispose()
+    this.coastDepth?.dispose()
   }
 }

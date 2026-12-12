@@ -32,12 +32,20 @@
     },
     "forest": {
       "albedo": "/assets/tex/forest_floor_albedo.jpg",
-      "normal": "/assets/tex/forest_floor_normal.jpg"
+      "normal": "/assets/tex/forest_floor_normal.jpg",
+      "rough": "/assets/tex/forest_floor_rough.jpg"
     },
     "detail": {
       "albedo": "/assets/tex/detail_albedo.jpg",
       "normal": "/assets/tex/detail_normal.jpg",
       "rough": "/assets/tex/detail_rough.jpg"
+    },
+    "lava": {
+      "albedo": "/assets/tex/lava_albedo.jpg",
+      "normal": "/assets/tex/lava_normal.jpg",
+      "rough": "/assets/tex/lava_rough.jpg",
+      "ao": "/assets/tex/lava_ao.jpg",
+      "height": "/assets/tex/lava_height.jpg"
     }
   },
   "hdri": {
@@ -46,5 +54,5 @@
     "sunset": "/assets/hdri/sunset.hdr",
     "overcast": "/assets/hdri/overcast.hdr"
   },
-  "generated": "2026-11-19T07:25:21.280Z"
+  "generated": "2026-12-11T21:59:54.689Z"
 }

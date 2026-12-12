@@ -4,7 +4,8 @@ import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { landCoverAt, hasLandCover } from '../sim/landcover'
-import { useFarForest } from '../sim/forestLod'
+import { FAR_TREE_SCALE, useFarForest } from '../sim/forestLod'
+import { forestCoverChance, treeLineLimit } from '../sim/forestPlacement'
 import { FOREST_GROUND_GLSL, forestCanGrow, MAX_TREE_SNOW, MIN_TREE_VEGETATION } from './forestGround'
 import type { EnvironmentDef, Params, VolcanoType } from '../sim/data'
 import type { Terrain } from './terrain'
@@ -142,6 +143,11 @@ export class Forest {
               vec3 worldRight = normalize(vec3(toCamera.z,0.0,-toCamera.x));
               vec3 localRight = normalize(vec3(dot(instanceMatrix[0].xyz,worldRight),0.0,dot(instanceMatrix[2].xyz,worldRight)));
               transformed = localRight * position.x + vec3(0.0,position.y,0.0);
+              // Compensate for sub-pixel tree cards at survey distance. The
+              // scale starts at 1.0 at the near/far switch, so there is no
+              // visible pop; it tops out before a tree can read as oversized.
+              float standDistance = distance(cameraPosition, root);
+              transformed *= 1.0 + smoothstep(${FAR_TREE_SCALE.start.toFixed(1)}, ${FAR_TREE_SCALE.end.toFixed(1)}, standDistance) * ${FAR_TREE_SCALE.gain.toFixed(2)};
             #endif
             if (ground.y < ${MIN_TREE_VEGETATION} || ground.z >= ${MAX_TREE_SNOW})
               transformed *= 0.0;
@@ -204,10 +210,11 @@ export class Forest {
         const z = (iz + (hash(2) - 0.5) * 0.9) * step
         if ((Math.hypot(x, z) <= 9000) !== (step === 28)) continue
         const cover = landCoverAt(this.env.id, x, z)
-        if (observed ? cover !== 10 && cover !== 95 : hash(3) > this.env.veg * 0.6) continue
+        if (observed ? hash(8) > forestCoverChance(cover, this.env.veg) : hash(3) > this.env.veg * 0.6) continue
         const y = this.terrain.renderedHeight(x, z)
         const surface = this.terrain.forestSurfaceAt(x, z)
-        if (y < this.env.seaLevel + 20 || !forestCanGrow(surface.vegetation, surface.snow)) continue
+        if (y < this.env.seaLevel + 20 || y > treeLineLimit(this.params.snowLine) ||
+          !forestCanGrow(surface.vegetation, surface.snow)) continue
         const species = conifer ? (hash(4) < 0.65 ? 0 : 1)
           : this.env.id === 'rift' || this.env.id === 'fault' ? 2 : hash(4) < 0.7 ? 3 : 2
         const sample = 35
@@ -350,10 +357,11 @@ export class Forest {
       // Thin the outer fringe gradually instead of revealing a hard circle.
       if (horizontal > 80 && hash(7) > (range - horizontal) / 80) continue
       const cover = landCoverAt(this.env.id, x, z)
-      if (observed ? cover !== 10 && cover !== 95 : hash(3) > this.env.veg) continue
+      if (observed ? hash(8) > forestCoverChance(cover, this.env.veg) : hash(3) > this.env.veg) continue
       const y = this.terrain.renderedHeight(x, z)
       const surface = this.terrain.forestSurfaceAt(x, z)
-      if (y < this.env.seaLevel + 20 || !forestCanGrow(surface.vegetation, surface.snow)) continue
+      if (y < this.env.seaLevel + 20 || y > treeLineLimit(this.params.snowLine) ||
+        !forestCanGrow(surface.vegetation, surface.snow)) continue
       const cameraDistance = Math.hypot(horizontal, p.y - y)
       if (cameraDistance > 1200) continue
       const species = conifer ? (hash(4) < 0.65 ? 0 : 1)

@@ -38,6 +38,8 @@ Weather audio adds stereo rain and surface patter, distance-delayed rolling thun
 - HDR effects run in a half-float linear buffer before tone mapping: depth-aware volumetric haze with sun-shadow-map sampling, screen-space contact shadows, occluded solar shafts/flares and heat shimmer following hot lava routes.
 - Sun and moon use filtered dynamic shadow maps. Terrain, trees, rock ejecta, molten clots and local ground relief cast shadows. Tiny sprite particles do not cast individual shadows; lava illumination uses bounded point-light approximations, not emissive global illumination.
 - Cinematic/High add a camera-local displaced rock mesh (6,240 vertices), rebuilt against the live surface. Density concentrates near the camera and increases around sampled curvature. It fades out over vegetation/snow and at orbit altitude; Balanced disables it.
+- Water uses a floating-point signed shore/depth field, shared swell displacement and normals, sky reflections, depth absorption, shoreward surf and wet beach materials. A bounded coastal mesh refines the waterline without raised bank ribbons. Tsunamis share the ocean surface, with drawdown, trailing crests, shallow-water amplification and breaking-only spray; this is a visual approximation, not a hydrodynamic inundation model.
+- Offshore swells use irregular, curved wave groups rather than uniform crossed sine bands. Pixel-footprint filtering suppresses unresolved waves/ripples and broadens sun glitter during zoom/orbit to limit moiré. Whitecaps are sparse, aerated crest foam that dims toward grey from directly overhead instead of reading as white paint. DEM coastlines interpolate a smoothed signed contour through the land/sea transition, avoiding staircase edges from abruptly deep ocean cells; this coastal interpolation is an approximation, not additional survey detail.
 - **WebGL2 limitations:** no hardware tessellation/control/evaluation shaders or hardware ray tracing. The local refinement and depth-buffer contact rays are compatible alternatives, not those features. Detail relief is procedural and visual, not part of the physical flow-routing field. Weather is an illustrative effect, not a meteorological simulation; shimmer uses temperature-weighted flow proxies rather than a fluid simulation of hot air.
 
 ## Screenshots
@@ -114,11 +116,28 @@ docs/           README screenshots
 
 ## Assets and attribution
 
-Textures and HDRIs are CC0 from [Poly Haven](https://polyhaven.com), vendored into `public/assets/` by `scripts/fetch-assets.mjs`. Six sites use NASA SRTM elevation data resampled into local 70 km terrain windows, including the Kenya Rift and Hawaiʻi's south coast; open-ocean bathymetry is procedural. The ESA WorldCover 2021 classification determines where forest, grass, bare ground and mapped water appear. Individual trees and streams are procedurally placed within that landscape, not surveyed positions.
+Terrain reads surveyed vegetation fractions per fragment instead of baking
+material borders onto the radial mesh. Cooled-rock albedo, normals and scalar
+maps share randomized patch sampling with stable mip gradients; enlarged
+landscape-scale fractures and independent broad weathering suppress repeated
+texture grids. The displacement map adds near-field bump relief, not changes
+to the surveyed DEM or flow-routing geometry. Tsunami trains begin at the
+nearest sampled waterline and retain a visible offshore water face, with
+breaking foam restricted to shallow water.
+Steep coastal faces use the actual rendered surface orientation for texture
+projection. A moving, locally refined ocean patch resolves the tsunami's
+taller asymmetric crest independently of the coarse horizon grid; its height
+is visually exaggerated and still capped by local water depth.
+Photographic UVs remain unwarped to avoid folded coordinates and dragged
+texels; randomized patches handle repetition instead. Ash, grass, sand and
+camera-local rock relief also use side projections rather than top-down-only
+mapping. The tsunami's narrow crest carries broken aerated foam.
+
+Textures and HDRIs are CC0 from [Poly Haven](https://polyhaven.com) and [ambientCG](https://ambientcg.com), vendored into `public/assets/` by `scripts/fetch-assets.mjs`. Bare cooled lava uses ambientCG's Rock 035 color, normal, roughness, ambient-occlusion and displacement maps; the full source list is in `public/assets/CREDITS.md`. Six sites use NASA SRTM elevation data resampled into local 70 km terrain windows, including the Kenya Rift and Hawaiʻi's south coast; open-ocean bathymetry is procedural. The ESA WorldCover 2021 classification determines where forest, grass, bare ground and mapped water appear. Individual trees and streams are procedurally placed within that landscape, not surveyed positions.
 
 Land-cover attribution: © ESA WorldCover project / Contains modified Copernicus Sentinel data (2021) processed by the ESA WorldCover consortium. Licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Zanaga et al., *ESA WorldCover 10 m 2021 v200*, [doi:10.5281/zenodo.7254221](https://doi.org/10.5281/zenodo.7254221).
 
-The camera-local forest uses CC0 [Tevy](https://tevy.dev/models) Norway spruce, Scots pine, umbrella acacia and sugar maple models with their authored LODs. Tree placement and stand density are illustrative approximations. Forest-floor albedo is [Forest Ground 01](https://polyhaven.com/a/forrest_ground_01) from Poly Haven, CC0.
+The camera-local forest uses CC0 [Tevy](https://tevy.dev/models) Norway spruce, Scots pine, umbrella acacia and sugar maple models with their authored LODs. Closed canopy follows mapped tree cover; grass and shrubland carry sparser climate-thinned trees. Far billboards grow slightly with viewing distance so woodland keeps a readable silhouette at survey scale. Tree placement and stand density are illustrative approximations. Forest-floor albedo is [Forest Ground 01](https://polyhaven.com/a/forrest_ground_01) from Poly Haven, CC0.
 
 Audio: existing field recordings — heavy rain and gusting blizzard wind by TRP (CC0), thunder by SholeColtis and Emulius (CC0), cold wind by craigsmith, sustained Mount Yasur tremor by felix.blume, pyroclastic-flow roar by newlocknew and volcano ambience by morganpurkis (CC0 / CC BY 3.0) — plus the Mount St. Helens blast by Digifish / DaveInCamas (CC BY 3.0, modified) and Joth's explosion (CC0). Full sources, changes and licenses are listed in `public/assets/audio/CREDITS.md`.
 

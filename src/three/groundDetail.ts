@@ -1,7 +1,8 @@
 import * as THREE from 'three'
-import { fbm2, smoothstep } from '../lib/noise'
+import { fbm2, smoothstep, GLSL_NOISE, GLSL_LAND_NOISE } from '../lib/noise'
 import type { Terrain } from './terrain'
 import type { AssetLibrary } from './textures'
+import { ROCK_FRAME_GLSL } from './rockMapping'
 
 /** Bounded WebGL alternative to hardware tessellation. Actual displaced
  * triangles, concentrated around a ground-level camera, not a parallax map.
@@ -35,7 +36,7 @@ export class GroundDetail {
     }
     geometry.setIndex(indices)
     const material = new THREE.MeshStandardMaterial({
-      map: assets.textures.basalt.albedo, normalMap: assets.textures.basalt.normal,
+      map: assets.textures.lava.albedo, normalMap: assets.textures.lava.normal,
       color: 0x65615c, roughness: .97, metalness: 0,
     })
     const depth = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking })
@@ -50,6 +51,27 @@ export class GroundDetail {
             if (vExposure < threshold) discard;
           `)
       }
+    }
+    const compileExposure = material.onBeforeCompile
+    material.onBeforeCompile = (shader, renderer) => {
+      compileExposure.call(material,shader,renderer)
+      shader.vertexShader = shader.vertexShader
+        .replace('#include <common>','#include <common>\nvarying vec3 vReliefPos; varying vec3 vReliefNormal;')
+        .replace('#include <begin_vertex>','#include <begin_vertex>\nvReliefPos=position;vReliefNormal=normal;')
+      shader.fragmentShader = shader.fragmentShader
+        .replace('#include <common>',`#include <common>
+          varying vec3 vReliefPos; varying vec3 vReliefNormal;
+          ${GLSL_NOISE}
+          ${GLSL_LAND_NOISE}
+          ${ROCK_FRAME_GLSL}`)
+        .replace('#include <map_fragment>',`
+          vec3 reliefWeights=pow(max(abs(normalize(vReliefNormal))-.5,vec3(0.0)),vec3(2.0));
+          reliefWeights/=max(1e-5,dot(reliefWeights,vec3(1.0)));
+          diffuseColor.rgb*=terrainPhoto(map,vReliefPos,8.0,reliefWeights);`)
+        .replace('#include <normal_fragment_maps>',`
+          vec3 reliefN=terrainPhotoNormal(normalMap,vReliefPos,8.0,reliefWeights,
+            normalize(vReliefNormal),vec2(.6));
+          normal=normalize(mat3(viewMatrix)*reliefN);`)
     }
     this.mesh = new THREE.Mesh(geometry, material)
     this.mesh.customDepthMaterial = depth
