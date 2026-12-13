@@ -1,5 +1,14 @@
 # Volcano audio sources
 
+## underwater-bubbles.ogg
+
+"Water.wav" by **Halion**, a submerged microphone recording of air pumped into water.
+
+- Source: https://freesound.org/people/Halion/sounds/17341/
+- Download: https://cdn.freesound.org/previews/17/17341_34454-hq.mp3
+- License: [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
+- Changes: excerpt 2–33 s, 50 Hz high-pass, compression, limiting and Ogg Vorbis encoding. Crossfaded at runtime.
+
 ## chunky-explosion.ogg
 
 "Chunky Explosion" by **Joth**.

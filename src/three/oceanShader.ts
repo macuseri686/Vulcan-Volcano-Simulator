@@ -1,6 +1,7 @@
 import { GLSL_NOISE } from '../lib/noise'
 import { OCEAN_WAVES_GLSL } from './oceanWaves'
 import { TSUNAMI_PROFILE } from '../sim/tsunamiProfile'
+import { foamSpan } from './hydrothermal'
 
 const COMMON = /* glsl */ `
   uniform float uTime, uExtent, uMaskTexel;
@@ -49,11 +50,19 @@ export const OCEAN_FRAGMENT = /* glsl */ `
   precision highp float;
   varying vec3 vWorld;
   uniform vec3 uCam, uSunDir, uSunColor, uDeep, uShallow, uSky, uSkyTop, uFog;
+  uniform float uCameraHeight;
+  uniform float uClosedVent;
   uniform float uFogDensity, uDaylight, uHasPanorama;
-  uniform sampler2D tNormal, tPanorama;
+  uniform sampler2D tNormal, tPanorama, tBubbles;
   ${COMMON}
   void main() {
     vec2 w = vWorld.xz;
+    // Once the rim seals, neither waves nor residual bubble foam can
+    // cross the scalloped divide into the lower, lava-filled crater.
+    if(uClosedVent>.5 && dot(w,w)<13000.){
+      float a=atan(w.y,w.x);
+      if(length(w)<99.*(1.+.09*sin(3.*a)+.045*cos(7.*a))) discard;
+    }
     if(uWave.z>=0.0 && uWave.w>.001) {
       float q=(length(w-uWave.xy)-uWave.z)/(${TSUNAMI_PROFILE.width.toFixed(1)}+uWave.z*${TSUNAMI_PROFILE.spread.toFixed(3)});
       #ifndef TSUNAMI_PATCH
@@ -175,16 +184,30 @@ export const OCEAN_FRAGMENT = /* glsl */ `
     float openFoam = clamp(caps,0.0,0.70) * mix(1.15,.24,topDown) + bore*.7;
     float foam = clamp(shoreFoam + contact + openFoam + crestLip*mix(.85,.5,topDown),0.0,0.95);
     foam *= 0.8 + bubbles * 0.2;
+    vec2 bubbleUv=.5+(w+vec2(turbulence-.5,gust-.5)*46.)/${foamSpan.toFixed(1)};
+    float upwelling=texture2D(tBubbles,bubbleUv).r;
+    float froth=0.;
+    if(upwelling>.01){
+      vec2 driftP=w-wind*uTime*2.4;
+      float curl=vfbm(driftP*.032+vec2(foamStreak,turbulence)*.83);
+      float web=1.-smoothstep(.012,.094,abs(curl-.48));
+      float broken=smoothstep(.27,.74,curl*.76+lace*.26+.17*foamStreak);
+      froth=smoothstep(.01,.82,upwelling)*(.09+.62*broken+.24*web)*(.48+.52*bubbles);
+      col+=vec3(.012,.084,.09)*upwelling*uDaylight;
+    }
+    foam=max(foam,froth);
     vec3 crestColor = mix(vec3(0.70,0.78,0.80),vec3(0.30,0.38,0.39),topDown*.9) *
       (0.025+uDaylight*0.975);
     vec3 surfColor = vec3(0.82,0.89,0.91) * (0.025+uDaylight*0.975);
     vec3 foamColor = mix(crestColor,surfColor,
-      clamp((shoreFoam+contact+crestLip*.65)/max(1e-3,foam),0.0,1.0));
+      clamp((shoreFoam+contact+crestLip*.65+froth)/max(1e-3,foam),0.0,1.0));
     col = mix(col,foamColor,foam);
     float fog = 1.0-exp(-camDist*camDist*uFogDensity*uFogDensity);
     col = mix(col,uFog,clamp(fog,0.0,1.0));
     float opacity = 1.0-exp(-depth*0.13);
     opacity = max(opacity,foam*0.92);
+    // Avoid an opaque sheet popping across the near plane on surfacing.
+    opacity *= smoothstep(0.,6.,uCameraHeight);
     if (opacity < 0.008) discard;
     gl_FragColor = vec4(col,opacity);
     #include <tonemapping_fragment>

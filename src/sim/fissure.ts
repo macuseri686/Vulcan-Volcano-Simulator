@@ -240,11 +240,11 @@ function escapeHollow(height:(x:number,z:number)=>number,path:{x:number,z:number
 /** Spill through the lower bank, then follow local fall rather than the
  * radial slope of an imaginary summit. A small head can fill hollows but
  * cannot climb out of a deep basin or reverse back over the channel. */
-export function fissureRunout(height:(x:number,z:number)=>number, x:number,z:number, length:number) {
+export function fissureRunout(height:(x:number,z:number)=>number, x:number,z:number, length:number, initialBearing?:number) {
   const path=[{x,z}]
   const step=26
-  let bearing=0, best=Infinity
-  for (const side of [0,Math.PI]) for (let i=-4;i<=4;i++) {
+  let bearing=initialBearing??0, best=Infinity
+  if(initialBearing===undefined) for (const side of [0,Math.PI]) for (let i=-4;i<=4;i++) {
     const angle=side+i*.22
     const h=(r:number)=>height(x+r*Math.cos(angle),z+r*Math.sin(angle))
     const score=Math.max(h(30),h(60),h(90))*.6+h(180)*.4

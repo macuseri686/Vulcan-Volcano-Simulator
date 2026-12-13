@@ -48,7 +48,7 @@ describe('formation renderer', () => {
   it('uses a finite flat normal and clips pools only after derivative-based shading', () => {
     const texture = new THREE.DataTexture()
     const system = Object.assign(Object.create(FormationSystem.prototype), {
-      type: TYPE_BY_ID.strato, group: new THREE.Group(),
+      type: TYPE_BY_ID.strato, env:{water:false}, group: new THREE.Group(),
       terrain: { renderedHeight: () => 0, forestSurfaceTexture: texture },
     }) as { makePool: (event: ReturnType<typeof lavaEpisodes>[number]) => {
       mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>
@@ -88,13 +88,32 @@ describe('formation renderer', () => {
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute([.5, .1, .5, .3, .5, .9], 2))
     const puffs: { x: number; fume: boolean }[] = []
     const system = Object.assign(Object.create(FormationSystem.prototype), {
-      puffs, random: () => .4, terrain: { renderedHeight: () => 500 },
+      puffs, env:{water:false}, random: () => .4, terrain: { renderedHeight: () => 500 },
     }) as { emitLavaFume(flow: unknown): void }
     system.emitLavaFume({ mesh: { geometry }, u: { uReveal: { value: .5 } } })
     expect(puffs).toHaveLength(1)
     expect(puffs[0].x).toBe(2000)
     expect(puffs[0].fume).toBe(true)
     geometry.dispose()
+  })
+
+  it('emits shoreline steam only after lava reaches a wet edge and stops as land rises',()=>{
+    const position=new THREE.Float32BufferAttribute([200,5,0,220,-5,0],3)
+    const reveal={value:.3}
+    const system=Object.assign(Object.create(FormationSystem.prototype),{
+      terrain:{geometry:{attributes:{position}}},env:{water:true,seaLevel:0},
+      flows:[{mesh:{visible:true},u:{uHeat:{value:1},uReveal:reveal},rockSamples:[{id:0,arrival:.5}]}],
+      contacts:[],shoreClock:0,steamBudget:0,puffs:[],random:()=>.5,
+    })
+    system.updateShoreSteam(.2)
+    expect(system.puffs).toHaveLength(0)
+    reveal.value=.8
+    system.updateShoreSteam(.2)
+    expect(system.puffs[0]).toMatchObject({steam:true,x:209.5})
+    const count=system.puffs.length
+    position.setY(1,3)
+    system.updateShoreSteam(.2)
+    expect(system.puffs).toHaveLength(count)
   })
 
   it('turns displaced formation ground to rock early without clearing natural forest', () => {
@@ -233,7 +252,10 @@ describe('formation renderer', () => {
       expect(episodes.filter(e => e.pooling).length).toBeGreaterThan(episodes.filter(e => !e.pooling).length)
       expect(episodes.every(e => e.end <= 1 && e.end > e.start)).toBe(true)
     }
-    for (const kind of ['cinder', 'maar', 'submarine', 'dome', 'caldera'] as const) expect(lavaEpisodes(kind)).toEqual([])
+    for (const kind of ['cinder', 'maar', 'dome', 'caldera'] as const) expect(lavaEpisodes(kind)).toEqual([])
+    const overflows=lavaEpisodes('submarine')
+    expect(overflows.length).toBeGreaterThan(1)
+    expect(overflows.every(e=>!e.pooling && e.start>.65 && e.end<=1)).toBe(true)
     expect(lavaEpisodes('strato').some(e => !e.pooling && e.start > .5)).toBe(true)
   })
 

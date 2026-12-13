@@ -50,6 +50,7 @@ export const lavaFragment = /* glsl */ `
   uniform float uHeat;
   uniform float uRadiance;
   uniform float uBasaltField;
+  uniform float uWaterline;
   varying float vSupplyEnd;
   uniform float uTemperature;
   uniform float uDaylight;
@@ -130,6 +131,7 @@ export const lavaFragment = /* glsl */ `
     float roughLight = clamp(dot(n, normalize(vec3(-0.4, 0.8, 0.3))), 0.0, 1.0);
     col += vec3(0.045, 0.037, 0.03) * raft * roughLight * (0.4 + grain) * uDaylight;
     col += vec3(0.13, 0.035, 0.004) * pow(max(0.0, 1.0 - abs(dot(view, n))), 3.0) * heat;
+    if(vSurface.y<=uWaterline) discard;
     gl_FragColor = vec4(col, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>

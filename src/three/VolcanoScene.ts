@@ -8,7 +8,7 @@ import { loadTerrainAO } from '../sim/terrainAO'
 import { loadCraterSurvey } from '../sim/craterSurvey'
 import { landCoverAt, loadLandCover } from '../sim/landcover'
 import { computeDerived, type Derived } from '../sim/physics'
-import { activeFissures, eruptionRiftTime, fieldAt } from '../sim/fissure'
+import { activeFissures, eruptionRiftTime, fieldAt, fractureLines } from '../sim/fissure'
 import { RiftMelt } from './riftMelt'
 import type { Phase, Quality } from '../sim/store'
 import { clamp, smoothstep } from '../lib/noise'
@@ -18,6 +18,7 @@ import { Terrain } from './terrain'
 import { SkyRig } from './sky'
 import { CloudDeck } from './clouds'
 import { Water } from './water'
+import { PillowFlows } from './pillowFlows'
 import { Plume } from './plume'
 import { BlastCloud } from './blastCloud'
 import { TerrainFragments } from './terrainFragments'
@@ -63,6 +64,7 @@ export class VolcanoScene {
   skyRig!: SkyRig
   clouds!: CloudDeck
   water!: Water
+  private pillows=new PillowFlows()
   plume!: Plume
   blastCloud!: BlastCloud
   fragments!: TerrainFragments
@@ -144,6 +146,7 @@ export class VolcanoScene {
   private gaugeLeverAt = -Infinity
   private gaugeBlastStrength = 0
   private pointScale = 1200
+  private surfaceAim = new THREE.Vector3()
   private tween: {
     p0: THREE.Vector3
     p1: THREE.Vector3
@@ -151,6 +154,8 @@ export class VolcanoScene {
     t1: THREE.Vector3
     t: number
     dur: number
+    crossing?: number
+    startDistance?: number
   } | null = null
   private resizeObserver: ResizeObserver
   private windDir = new THREE.Vector2(0.92, 0.37).normalize()
@@ -270,7 +275,7 @@ export class VolcanoScene {
 
     this.water = new Water(this.assets, this.terrain)
     this.water.linkSky(this.skyRig.sky.material.uniforms)
-    this.scene.add(this.water.mesh)
+    this.scene.add(this.water.mesh,this.water.gas.points,this.pillows.mesh,this.pillows.pool)
 
     this.plume = new Plume(this.assets)
     this.scene.add(this.plume.points)
@@ -398,6 +403,10 @@ export class VolcanoScene {
   private get trackingVent() {
     return this.dive && !this.roam && this.env.id==='ocean' &&
       (this.type.id==='submarine' || this.type.id==='fissure')
+  }
+
+  private get oceanRift() {
+    return this.type?.id==='fissure' && this.env.id==='ocean'
   }
 
   setDive(on:boolean) {
@@ -599,19 +608,24 @@ export class VolcanoScene {
     if (this.trackingVent) {
       const source=t.id==='fissure' ? fieldAt(this.env.id).feeds[0] : {x:0,z:0}
       target.set(source.x,this.terrain.renderedHeight(source.x,source.z)+8,source.z)
+      if (t.id==='submarine') target.y+=68*smoothstep(.012,.094,this.terrain.progressValue)
       if (target.y<0) {
-        pos.copy(target).add(new THREE.Vector3(122,98,104))
+        pos.copy(target).add(this.oceanRift ? new THREE.Vector3(155,238,170) : new THREE.Vector3(330,300,300))
         pos.y=Math.max(pos.y,this.terrain.renderedHeight(pos.x,pos.z)+35)
       }
     } else if (this.env.water && target.y<0) {
       target.y=this.env.seaLevel
       pos.y=Math.max(pos.y,650)
+      if (this.env.id==='ocean' && (t.id==='submarine'||t.id==='fissure')) pos.set(640,1120,760)
     }
 
     const fromPos = intro
       ? new THREE.Vector3(pos.x * 1.55, pos.y + 3200, pos.z * 1.55)
       : this.camera.position.clone()
     const fromTarget = intro ? new THREE.Vector3(0, targetY * 0.4, 0) : this.controls.target.clone()
+    const sea=this.env.seaLevel
+    const oceanView=this.env.id==='ocean' && (t.id==='submarine'||this.oceanRift)
+    const crosses=oceanView && (fromPos.y-sea)*(pos.y-sea)<0
 
     this.tween = {
       p0: fromPos,
@@ -619,7 +633,9 @@ export class VolcanoScene {
       t0: fromTarget,
       t1: target,
       t: 0,
-      dur: intro ? 6.5 : 2.1,
+      dur: intro ? 6.5 : crosses ? 3.2 : 2.1,
+      crossing: crosses ? (sea-fromPos.y)/(pos.y-fromPos.y) : undefined,
+      startDistance: oceanView && !this.trackingVent ? Math.min(500,fromPos.distanceTo(fromTarget)) : undefined,
     }
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
       this.tween = null
@@ -741,6 +757,15 @@ export class VolcanoScene {
     if (on) {
       this.tween = null
       this.controls.autoRotate = false
+      // Flush any residual orbit drag without transferring its momentum
+      // into the first-person view.
+      const eye=this.camera.position.clone(), target=this.controls.target.clone()
+      this.controls.enableDamping=false
+      this.controls.update()
+      this.camera.position.copy(eye)
+      this.controls.target.copy(target)
+      this.camera.lookAt(target)
+      this.controls.enableDamping=true
       this.controls.minDistance = 1
       this.controls.maxDistance = 120000
       this.controls.minPolarAngle = 0.001
@@ -874,6 +899,7 @@ export class VolcanoScene {
     this.gaugeBlastAt = -Infinity
     this.gaugeBlastStrength = 0
     this.formation.clear()
+    if (this.oceanRift) this.formation.start(this.type,this.env)
     this.interior.hide()
     this.phase = 'erupting'
     // Hold the fireworks until the camera has swung in: the opening blast is
@@ -902,7 +928,7 @@ export class VolcanoScene {
     this.frameEruption()
     // Prepare the rift channels during the approach. Never reveal a whole
     // length of already elapsed flow on the first frame of a late build.
-    if (this.type.id==='fissure') this.buildLava()
+    if (this.type.id==='fissure' && !this.oceanRift) this.buildLava()
     this.callbacks.onPhase('erupting')
     this.callbacks.onProgress(0)
 
@@ -1000,7 +1026,7 @@ export class VolcanoScene {
       rate *= 1.20
       power *= 1.22
     }
-    if (this.type.id !== 'caldera' && vents.length) this.jet.start(vents, this.derived.intensity, rate, power, spread,this.type.id==='fissure')
+    if (this.type.id !== 'caldera' && !this.oceanRift && vents.length) this.jet.start(vents, this.derived.intensity, rate, power, spread,this.type.id==='fissure')
     else this.jet.stop()
     if ((style === 'Hawaiian' || style === 'Strombolian') && !['cinder','caldera','fissure'].includes(this.type.id)) {
       this.fountains.start(vents[0], this.derived.intensity)
@@ -1108,6 +1134,9 @@ export class VolcanoScene {
   }
 
   private resetFX() {
+    this.pillows.mesh.visible=false
+    this.pillows.pool.visible=false
+    this.water.gas.reset()
     this.riftMelt.mesh.visible=false
     this.chamberReadings.reset()
     this.gaugeLeverAt = -Infinity
@@ -1153,9 +1182,15 @@ export class VolcanoScene {
     if (this.tween) {
       this.tween.t += dt
       const k = clamp(this.tween.t / this.tween.dur, 0, 1)
-      const e = 1 - Math.pow(1 - k, 3)
+      const crossing=this.tween.crossing
+      // Ease on both sides of the interface instead of racing through it
+      // in the first few frames of a dive or surfacing manoeuvre.
+      const e = crossing===undefined ? 1 - Math.pow(1 - k, 3)
+        : k<.5 ? crossing*smoothstep(0,.5,k) : crossing+(1-crossing)*smoothstep(.5,1,k)
       this.camera.position.lerpVectors(this.tween.p0, this.tween.p1, e)
       this.controls.target.lerpVectors(this.tween.t0, this.tween.t1, e)
+      if(this.tween.startDistance!==undefined)
+        this.controls.minDistance=THREE.MathUtils.lerp(this.tween.startDistance,500,e)
       if (k >= 1) this.tween = null
     }
 
@@ -1187,7 +1222,21 @@ export class VolcanoScene {
       this.camera.position.y += lift
       this.controls.target.y += lift
     }
-    const near = this.camera.position.y - ground < 200 ? .25 : 15
+    const altitude=this.camera.position.y-this.env.seaLevel
+    if(!this.roam && this.env.id==='ocean' && (this.type.id==='submarine'||this.oceanRift) &&
+        (this.trackingVent || this.tween?.startDistance!==undefined)){
+      // Keep the orbit pivot on the vent, but look up the bubble column
+      // as the water surface starts to obscure the crater. This also
+      // works in reverse when diving back down from the overview.
+      const target=this.controls.target
+      const blend=smoothstep(this.oceanRift ? -270 : -135,0,altitude)*smoothstep(0,55,this.env.seaLevel-target.y)
+      this.surfaceAim.copy(target)
+      const top=this.env.seaLevel+Math.min(0,altitude-8)
+      this.surfaceAim.y+=Math.max(0,top-target.y)*blend
+      this.camera.lookAt(this.surfaceAim)
+    }
+    const clearance=Math.min(this.camera.position.y-ground,this.env.water ? Math.abs(altitude) : Infinity)
+    const near = .25+14.75*smoothstep(200,320,clearance)
     if (this.camera.near !== near) {
       this.camera.near = near
       this.camera.updateProjectionMatrix()
@@ -1223,21 +1272,33 @@ export class VolcanoScene {
       if (this.showChamber) this.interior.update(this.type, this.baseY, this.ventY, p, this.time, formationReservoir(this.type.id, p))
     }
     this.ventY = this.terrain.analyticProgress(0, 0)
+    if (this.trackingVent && !this.tween && this.oceanRift) {
+      const source=fieldAt(this.env.id).feeds[0]
+      const floor=this.terrain.renderedHeight(source.x,source.z)
+      this.controls.target.y+=(floor+10-this.controls.target.y)*(1-Math.exp(-dt*2))
+    }
     if (this.trackingVent && !this.tween && this.type.id==='submarine') {
       // Track the rising summit. Pull back as it shoals so the camera
       // clears the new island instead of falling inside the cone.
       const summit=this.terrain.renderedHeight(0,0)
-      const rise=summit+8-this.controls.target.y
+      const rise=(summit+8+68*smoothstep(.012,.094,p)-this.controls.target.y)*(1-Math.exp(-dt*5))
       this.controls.target.y+=rise
       this.camera.position.y+=rise
       const range=this.camera.position.distanceTo(this.controls.target)
-      const minimum=16+2400*smoothstep(-125,240,summit)
+      const minimum=16+2400*smoothstep(-215,310,summit-this.env.seaLevel)
       if (range<minimum) this.camera.position.sub(this.controls.target).setLength(minimum).add(this.controls.target)
     }
     if (this.type.id==='fissure') {
       this.ruptures(previous,p,false)
     }
     this.formation.update(p, dt, this.time, this.pointScale)
+    if (this.type.id==='submarine' && this.env.water)
+      this.pillows.update(this.terrain,p,this.time,this.env.seaLevel)
+    else {
+      this.pillows.mesh.visible=false
+      this.pillows.pool.visible=false
+      this.pillows.outlets.length=0
+    }
     for (const event of FORMATION_EVENTS[this.type.id]) {
       if (previous < event.start && p >= event.start &&
         (event.process === 'steam-blast' || this.type.id === 'caldera' && event.process === 'tephra')) {
@@ -1287,6 +1348,9 @@ export class VolcanoScene {
     const m = this.camera.matrixWorld.elements
     return {
       kind: this.type.id, style: this.derived.style, phase: this.phase, time: this.time,
+      diveDepth:this.env.water ? Math.max(0,this.env.seaLevel-p.y) : 0,
+      bubbles:this.water.gas.activity,
+      surfaceBubbles:this.water.gas.surfaceActivity,
       progress: this.phase === 'erupting' ? this.erupT / this.erupDur
         : this.phase === 'forming' ? this.formT / FORMATION_SECONDS : this.phase === 'idle' ? 0 : 1,
       intensity: this.intensity * this.derived.intensity,
@@ -1297,7 +1361,7 @@ export class VolcanoScene {
       ash: this.derived.ashFactor,
       lava: this.phase==='forming' && this.type.id==='fissure' ? this.formation.chamberActivity.heat
         : this.phase === 'forming' && this.jet.active ? this.terrain.progressValue * 0.3 : activity.lava,
-      lahar: activity.lahar, waterContact: activity.steam, distance,
+      lahar: activity.lahar, waterContact: Math.max(activity.steam,this.formation.steamActivity), distance,
       pan: (dx * m[0] + dy * m[1] + dz * m[2]) / distance,
     }
   }
@@ -1344,6 +1408,7 @@ export class VolcanoScene {
     const t = clamp(this.erupT / this.erupDur, 0, 1)
     if (this.type?.id==='fissure' && this.blastFired) {
       const now=eruptionRiftTime(t)
+      if (this.oceanRift) this.formation.update(now,dt,this.time,this.pointScale)
       this.ruptures(eruptionRiftTime((this.erupT-dt)/this.erupDur),now,true)
     }
     if (this.type?.id === 'caldera' && this.blastFired && !this.calderaCurrentsStarted &&
@@ -1394,6 +1459,7 @@ export class VolcanoScene {
   }
 
   private updateAftermath(dt: number) {
+    if (this.oceanRift) this.formation.update(1,dt,this.time,this.pointScale)
     this.intensity += (0 - this.intensity) * Math.min(1, dt * 1.2)
     this.lavaHeat = Math.max(0.04, this.lavaHeat - dt * 0.022)
     this.lava.setHeat(this.lavaHeat)
@@ -1424,7 +1490,7 @@ export class VolcanoScene {
       let vents=distributed ? this.eruptionVents(!this.formed) : []
       if (this.type.id==='fissure') {
         const erupting=this.phase==='erupting' && this.blastFired
-        if (erupting || this.phase==='forming') this.riftMelt.update(this.riftTime(),this.time,this.env.id)
+        if (!this.oceanRift && (erupting || this.phase==='forming')) this.riftMelt.update(this.riftTime(),this.time,this.env.id)
         else this.riftMelt.mesh.visible=false
         this.terrain.setRiftTime(erupting ? this.riftTime() : -1)
         if (erupting) {
@@ -1454,6 +1520,7 @@ export class VolcanoScene {
       const submerged = this.env.water && this.ventY < this.env.seaLevel - 20
       height = 350 + activity.tephra * 4200 + activity.steam * 1200
       pIntensity = submerged ? 0 : activity.tephra * .75 + activity.steam * .55 + activity.lava * .08
+      if(this.type.id==='submarine') pIntensity*=.24
       steam = this.type.id === 'maar' || this.type.id === 'submarine' ? 1 : .2
       plumeDark = this.type.id === 'maar' ? .18 : activity.tephra > .05 ? .72 : .1
     } else if (this.phase === 'erupting') {
@@ -1481,7 +1548,7 @@ export class VolcanoScene {
       plumeDark=.08
       pIntensity*=this.phase==='erupting' ? .19 : this.phase==='forming' ? .55 : .23
     }
-    this.plume.setIntensity(pIntensity)
+    this.plume.setIntensity(this.oceanRift ? 0 : pIntensity)
     const style = this.derived.style
     const widthScale =
       this.phase === 'erupting'
@@ -1519,7 +1586,8 @@ export class VolcanoScene {
     this.blastCloud.update(dt, this.pointScale)
     this.fragments.update(dt)
     this.forest.update(this.camera,this.pointScale)
-    if (this.groundDetail.update(dt, this.camera, this.quality !== 'balanced')) {
+    const submerged=this.env.water && this.camera.position.y<this.env.seaLevel
+    if (this.groundDetail.update(dt, this.camera, this.quality !== 'balanced' && !submerged)) {
       this.renderer.shadowMap.needsUpdate = true
     }
     this.ash.update(
@@ -1575,7 +1643,24 @@ export class VolcanoScene {
         this.water.setWave(0, 0, -1, 0)
       }
     }
+    const closedVent=this.pillows.pool.visible && this.pillows.pool.position.y>=this.env.seaLevel-1
+    this.water.setClosedVent(closedVent)
     this.water.update(this.time, this.skyRig.sunDir, this.skyRig.sun.color, this.camera, this.windDir)
+    if(this.env.water && (this.oceanRift || this.type.id==='submarine' || this.type.id==='shield')){
+      const active=this.phase==='forming' || (this.phase==='erupting' && this.blastFired)
+      const sources=!active ? [] : this.oceanRift ? activeFissures(this.riftTime(),this.env.id)
+        .map(v=>{
+          const line=fractureLines(v.z,this.env.id).find(l=>l.id===v.focus)!
+          return {x:v.x,z:v.z,radius:line.width*.55*line.taper,along:34}
+        })
+        : this.type.id==='shield' ? (this.phase==='forming' && this.terrain.progressValue>.045 && this.ventY<this.env.seaLevel
+          ? [{x:0,z:0,radius:this.type.profile.crater*.65}] : [])
+        : this.phase==='forming' && this.terrain.progressValue>.045
+          ? closedVent
+            ? this.pillows.outlets
+            : [{x:0,z:0,radius:61*smoothstep(.012,.094,this.terrain.progressValue)},...this.pillows.outlets] : []
+      this.water.gas.update(dt,this.env.seaLevel,this.terrain,sources,this.pointScale,this.camera.position.y-this.env.seaLevel)
+    }
     this.clouds.update(this.time, this.camera, this.skyRig.sunDir, this.skyRig.sun.color, this.dimCurrent)
     this.clouds.setLighting(daylight, this.weather.kind === 'storm' ? .75 : 0, this.weather.flash,
       this.skyRig.cloudAmbientColor, solar.twilight)
@@ -1598,7 +1683,9 @@ export class VolcanoScene {
     }
 
     const au = this.post.atmosphere.uniforms
-    au.uDiveDepth.value=this.env.water ? Math.max(0,this.env.seaLevel-this.camera.position.y) : 0
+    au.uDiveDepth.value=this.env.water ? this.env.seaLevel-this.camera.position.y : -1e6
+    const hot=this.type.id==='submarine' && this.phase==='forming' ? this.formation.chamberActivity.heat : 0
+    au.uSubseaVent.value.set(0,this.ventY+58,0,hot)
     au.uLayer.value = this.env.platform + 700
     au.uWeather.value = this.weather.kind === 'storm' ? 2 : this.weather.kind === 'snow' ? 1 : 0
     au.uCloudBase.value = this.env.platform + (this.weather.kind === 'snow' ? 3400 : 4200)
@@ -1802,6 +1889,7 @@ export class VolcanoScene {
     this.forest.dispose()
     this.formation.dispose()
     this.water.dispose()
+    this.pillows.dispose()
     this.plume.dispose()
     this.blastCloud.dispose()
     this.fragments.dispose()

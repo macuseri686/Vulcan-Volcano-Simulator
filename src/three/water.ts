@@ -7,12 +7,14 @@ import { Tsunami } from './tsunami'
 import { makeShoreField } from '../sim/shoreField'
 import { OCEAN_VERTEX, OCEAN_FRAGMENT } from './oceanShader'
 import { createTsunamiGeometry } from './tsunamiGeometry'
+import { Hydrothermal } from './hydrothermal'
 
 const MASK_N = 1024
 const MASK_EXTENT = 34000
 
 /** One coherent ocean surface, shared by swells, surf and tsunami shoaling. */
 export class Water {
+  readonly gas=new Hydrothermal()
   mesh: THREE.Mesh
   /** Nearest wet ground to the vent, measured when the shared depth mask builds. */
   waveStartRadius = 1100
@@ -38,8 +40,11 @@ export class Water {
       uFog: { value: new THREE.Color(0xa9c0cd) },
       uFogDensity: { value: 0.00005 },
       uCam: { value: new THREE.Vector3() },
+      uCameraHeight: { value: 1000 },
+      uClosedVent: { value: 0 },
       tNormal: { value: assets.waterNormal },
       tMask: { value: this.mask },
+      tBubbles: { value: this.gas.foam },
       uExtent: { value: MASK_EXTENT },
       uMaskTexel: { value: 1 / MASK_N },
       uWind: { value: new THREE.Vector2(1,0.3) },
@@ -81,6 +86,7 @@ export class Water {
   }
 
   setEnvironment(env: EnvironmentDef, rebuildMask = true) {
+    this.gas.reset()
     this.mesh.visible = env.water
     this.mesh.position.y = env.seaLevel
     this.uniforms.uFog.value.set(env.fogColor)
@@ -89,6 +95,10 @@ export class Water {
     this.uniforms.uShallow.value.set(env.id === 'coast' ? 0x2f7370 : 0x1f5c68)
     if (env.water && rebuildMask) this.buildMask(env)
     if (!env.water) this.setWave(0,0,-1,0)
+  }
+
+  setClosedVent(closed:boolean){
+    this.uniforms.uClosedVent.value=closed ? 1 : 0
   }
 
   buildMask(env: EnvironmentDef) {
@@ -123,6 +133,7 @@ export class Water {
     this.uniforms.uSunDir.value.copy(sunDir)
     this.uniforms.uSunColor.value.copy(sunColor)
     this.uniforms.uCam.value.copy(camera.position)
+    this.uniforms.uCameraHeight.value=camera.position.y-this.mesh.position.y
     if (wind) this.uniforms.uWind.value.copy(wind).normalize()
     this.mesh.position.x = camera.position.x
     this.mesh.position.z = camera.position.z
@@ -130,6 +141,7 @@ export class Water {
   }
 
   dispose() {
+    this.gas.dispose()
     this.mesh.geometry.dispose()
     ;(this.mesh.material as THREE.Material).dispose()
     this.mask.dispose()

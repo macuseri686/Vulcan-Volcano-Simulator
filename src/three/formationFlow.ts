@@ -138,6 +138,11 @@ export function poolSurfaceState(height: (x: number, z: number) => number,
 
 /** Visual emplacement pulses, independent of the surveyed edifice clock. */
 export function lavaEpisodes(kind: VolcanoKind): LavaEpisode[] {
+  // Separate the exposed overflows from the pillow deposition clocks:
+  // they transport the same melt and must not add a second edifice.
+  if(kind==='submarine') return Array.from({length:5},(_,i)=>({
+    process:'lava',start:.685+i*.051,end:.785+i*.051,angle:.7+i*2.4,vent:0,pooling:false,
+  }))
   const sources = FORMATION_EVENTS[kind].filter(e => e.process === 'lava')
   if (!sources.length) return []
   // Space visible batches independently of the short geological source clocks.

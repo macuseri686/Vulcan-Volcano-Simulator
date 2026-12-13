@@ -25,6 +25,7 @@ function lavaMaterial(assets: AssetLibrary, ownReveal = false, lake = false) {
     uHeat: { value: 0 },
     uRadiance: { value: 0 },
     uBasaltField: { value: 0 },
+    uWaterline: { value: -1e6 },
     uTemperature: { value: 1140 },
     uDaylight: { value: 1 },
     uReveal: { value: ownReveal ? 1 : 0 },
@@ -281,6 +282,12 @@ export class LavaSystem {
     const main = lavaMaterial(this.assets, false)
     main.uniforms.uBasaltField.value=type.id==='fissure' ? 1 : 0
     const lake = lavaMaterial(this.assets, true, true)
+    if(env.water){
+      // Drape lifts the ribbon five metres for depth precision. Test the
+      // supporting terrain, not the raised display surface.
+      main.uniforms.uWaterline.value=env.seaLevel+5.25
+      lake.uniforms.uWaterline.value=env.seaLevel+.25
+    }
     this.disposeMaterials()
     this.main = main
     this.lakeMat = lake
@@ -379,6 +386,32 @@ export class LavaSystem {
       // made bright crossing ribbons above the lake.
       const mesh = yield* owner.ribbonSteps(pts, width, rnd, owner.main.material, phase, rimFedLake)
       if (mesh) {
+        // Wide Hawaiian flows can meet the sea at a margin before the
+        // centreline terminates. Use the same bed cutoff as the shader.
+        if(env.water && type.id==='shield'){
+          const {position,uv}=mesh.geometry.attributes
+          const waterline=owner.main.uniforms.uWaterline.value
+          let added=0
+          for(let i=0;i<position.count && added<8;i+=3){
+            for(let k=0;k<3;k++){
+              const a=i+k,b=i+(k+1)%3
+              const h=position.getY(a)-waterline,d=waterline-position.getY(b)
+              if(h<=0 || d<0) continue
+              const t=h/(h+d)
+              const x=position.getX(a)*(1-t)+position.getX(b)*t
+              const z=position.getZ(a)*(1-t)+position.getZ(b)*t
+              const arrival=phase+(1-phase)*(uv.getY(a)*(1-t)+uv.getY(b)*t)
+              const trigger=Math.min(.97,arrival)
+              const nearby=contacts.find(c=>Math.hypot(c.x-x,c.z-z)<120)
+              if(nearby) nearby.trigger=Math.min(nearby.trigger,trigger)
+              else {
+                contacts.push({x,y:env.seaLevel+4,z,trigger})
+                added++
+              }
+              break
+            }
+          }
+        }
         if (supplyEnd>0) mesh.geometry.setAttribute('aSupplyEnd',new THREE.BufferAttribute(
           new Float32Array(mesh.geometry.attributes.position.count).fill(supplyEnd),1))
         owner.ribbons.push(mesh)
@@ -634,9 +667,10 @@ export class LavaSystem {
       dirZ /= dl
 
       p = p.clone().add(new THREE.Vector3(dirX * step, 0, dirZ * step))
-      const nh = terrain.analytic(p.x, p.z)
+      const nh = env.water ? terrain.renderedHeight(p.x,p.z) : terrain.analytic(p.x, p.z)
       if (isWaterContact(env, p.x, p.z, nh)) {
         const sea = env.water && nh <= env.seaLevel + 1.5
+        if(sea) { p.y=nh; pts.push(p.clone()) }
         onWater?.(new THREE.Vector3(p.x, sea ? env.seaLevel + 4 : terrain.renderedHeight(p.x, p.z) + 5, p.z), false)
         break
       }

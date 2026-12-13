@@ -22,6 +22,7 @@ import { updateIndexedNormals } from './updateNormals'
 import { calderaFloorDepth, calderaClearing, calderaVentDepth, CALDERA_COVER_GLSL } from '../sim/calderaSequence'
 import { fissureSection, riftRelief, riftBlock, type RiftSection } from '../sim/fissure'
 import { RiftWalls } from './riftWalls'
+import { submarineVent } from '../sim/submarine'
 import { TerrainLight, TERRAIN_LIGHT_GLSL } from './terrainLight'
 import { extendLakeLevels, lakeCoverage, lakeGround, refineLakeShore } from './lakeShore'
 import { craterRotation } from '../sim/craterOrientation'
@@ -776,6 +777,14 @@ export class Terrain {
           // crushing every surface into muddy grey.
           // Deep vent walls occlude skylight even under overhead sun.
           float throat = smoothstep(20.0,225.0,vVentDepth)*smoothstep(.40,.59,uFormation);
+          if (vVentDepth<0.) {
+            float pit=smoothstep(8.,78.,-vVentDepth)*smoothstep(.012,.094,uFormation);
+            throat=pit;
+            float shell=vfbm(vTerrainPos.xz*.12+uShoreTime*.045);
+            float cracks=1.-smoothstep(.006,.052,abs(shell-.47));
+            totalEmissiveRadiance+=vec3(6.8,.68,.018)*pit*(.05+cracks+.3*smoothstep(.56,.76,shell))*
+              smoothstep(.065,.12,uFormation)*(1.-smoothstep(.78,.99,uFormation));
+          }
           if (uKenya>.5) {
             // Dry grasses dominate the terraces. Broken green scrub follows
             // the moister drainage and mapped woodland; scarps expose tuff.
@@ -820,6 +829,14 @@ export class Terrain {
           float clock = uRiftTime<0.0 ? uFormation : uRiftTime;
           float molten = step(.1,vRift.z)*smoothstep(vRift.z,vRift.z+.025,clock)*
             (1.0-smoothstep(vRift.w-.02,vRift.w+.025,clock));
+          if (molten>0. && uHasOcean>.5 && coastHeight < -20.) {
+            // Exposed melt is confined to narrow seams in rapidly chilled
+            // crust. Use the deformed wall position, not a floating sheet.
+            vec2 skinUv=vTerrainPos.xz*.19+vTerrainPos.y*vec2(.09,.13);
+            float shell=vfbm(skinUv+vnoise(skinUv*.36+uShoreTime*.026));
+            float seam=1.-smoothstep(.003,.035,abs(shell-.49));
+            molten*=seam*seam*smoothstep(.78,1.,vRift.y)*1.6;
+          }
           totalEmissiveRadiance += vec3(4.2,.42,.012)*molten*
             smoothstep(.64,1.05,vRift.y+contactDetail*.35);
           `,
@@ -990,7 +1007,8 @@ export class Terrain {
       const z = this.zs[i]
       this.baseY[i] = baseHeight(env, x, z, rv)
       corrections[i] = summitGroundCorrection(env, type, x, z)
-      vents.setX(i,type.id==='caldera' ? calderaVentDepth(type.profile.crater,x,z) : 0)
+      vents.setX(i,type.id==='caldera' ? calderaVentDepth(type.profile.crater,x,z)
+        : type.id==='submarine' ? -Math.max(0,submarineVent(x,z)) : 0)
       const section=type.id==='fissure' ? fissureSection(x,z,env.id) : undefined
       if (this.riftSections && this.riftBlockY) {
         this.riftSections[i]=section

@@ -6,6 +6,9 @@ import { ventActivity } from '../sim/lavaPulse'
 
 export type SoundLayer = 'rumble' | 'jet' | 'lava' | 'steam' | 'lahar' | 'grit'
 export interface VolcanoSoundState {
+  diveDepth?: number
+  bubbles?: number
+  surfaceBubbles?: number
   kind: VolcanoKind
   style: EruptionStyle
   phase: Phase
@@ -110,7 +113,8 @@ export function volcanoMix(state: VolcanoSoundState) {
     levels.rumble = (0.6 + growth * 0.5) * fade
     levels.grit = (0.06 + growth * 0.10) * fade * clamp(state.steam * 2, 0, 1)
     // Ash cloud and smoke plumes hiss and rustle while the edifice grows.
-    levels.steam = (0.55 + growth * 0.35) * fade * clamp(state.steam * 2, 0, 1)
+    levels.steam = (0.55 + growth * 0.35) * fade * clamp(state.steam * 2, 0, 1) +
+      clamp(state.waterContact,0,1)*.9
     // Magma in the growing chamber bubbles before any surface stream exists.
     levels.lava = (0.12 + growth * 0.22) * fade
     if (state.kind==='fissure') {

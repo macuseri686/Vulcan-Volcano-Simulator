@@ -19,9 +19,11 @@ describe('physical volcano sound profiles', () => {
     expect(mix.levels.steam).toBeGreaterThan(0.05)
     expect(mix.levels.grit).toBeGreaterThan(0.02)
     // ...and silent when no smoke is on screen.
-    const clear = volcanoMix(soundingState({ phase: 'forming', progress: 0.5, lava: 0, intensity: 0, steam: 0 }))
+    const clear = volcanoMix(soundingState({ phase: 'forming', progress: 0.5, lava: 0, intensity: 0, steam: 0, waterContact:0 }))
     expect(clear.levels.steam).toBe(0)
     expect(clear.levels.grit).toBe(0)
+    const shore=volcanoMix(soundingState({kind:'shield',phase:'forming',steam:0,waterContact:1}))
+    expect(shore.levels.steam).toBeGreaterThan(.05)
     expect(volcanoMix(soundingState({ phase: 'forming', progress: 1 })).levels.rumble).toBe(0)
   })
   it('gives a shield a clearly audible gas breakout and ash-independent sustained roar', () => {

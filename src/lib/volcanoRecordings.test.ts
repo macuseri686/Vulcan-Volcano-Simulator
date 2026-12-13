@@ -19,7 +19,7 @@ afterEach(() => vi.unstubAllGlobals())
 describe('licensed volcano recordings', () => {
   it('loads local assets and tolerates a missing recording independently', async () => {
     const fetcher = vi.fn(async (url: string) => ({
-      ok: /ambience|rumble|roar|rift-/.test(url), status: 404,
+      ok: /ambience|rumble|roar|rift-|underwater-bubbles/.test(url), status: 404,
       arrayBuffer: async () => new ArrayBuffer(4),
     }))
     vi.stubGlobal('fetch', fetcher)
@@ -32,7 +32,8 @@ describe('licensed volcano recordings', () => {
     expect(loaded.rockfalls).toBeDefined()
     expect(loaded.fountains).toBeDefined()
     expect(loaded.fracture).toBeDefined()
-    expect(fetcher).toHaveBeenCalledTimes(8)
+    expect(loaded.bubbles).toBeDefined()
+    expect(fetcher).toHaveBeenCalledTimes(9)
     expect(fetcher.mock.calls.every(([url]) => url.startsWith('/assets/audio/'))).toBe(true)
   })
   it('falls back to synthesis on network or decoding failure', async () => {

@@ -16,7 +16,8 @@ export class AtmospherePass extends ShaderPass {
         uSunColor: { value: new THREE.Color() },
         uSunDirection: { value: new THREE.Vector3(0, 1, 0) },
         uSunPower: { value: 1 },
-        uDiveDepth: { value: 0 },
+        uDiveDepth: { value: -1e6 },
+        uSubseaVent: {value:new THREE.Vector4()},
         uFogColor: { value: new THREE.Color() },
         uDensity: { value: 0 }, uLayer: { value: 1500 },
         uWeather: { value: 0 }, uCloudBase: { value: 5000 },
@@ -41,6 +42,7 @@ export class AtmospherePass extends ShaderPass {
         uniform vec3 uCamera, uSun, uSunColor, uFogColor;
         uniform vec3 uSunDirection;
         uniform float uSunPower, uDiveDepth;
+        uniform vec4 uSubseaVent;
         uniform float uDensity, uLayer, uTime;
         uniform float uWeather,uCloudBase;
         uniform int uSteps, uHeatCount;
@@ -61,13 +63,13 @@ export class AtmospherePass extends ShaderPass {
         // first. Distances are in metres, with survey-scale visibility.
         vec3 submerged(vec3 ray, float range) {
           vec3 color=texture2D(tDiffuse,vUv).rgb;
-          float surface=ray.y>0. ? uDiveDepth/ray.y : 1.e9;
+          float surface=ray.y>0. ? max(0.,uDiveDepth)/ray.y : 1.e9;
           float path=min(range,surface);
           vec3 p=uCamera+ray*path;
           vec3 sun=-refract(-uSunDirection,vec3(0.,1.,0.),.75);
-          float daylight=uSunPower*exp(-uDiveDepth*.023);
+          float daylight=uSunPower*exp(-uDiveDepth*.0045);
           float phase=pow(max(dot(ray,sun),0.),12.);
-          vec3 water=vec3(.003,.024,.044)+daylight*vec3(.012,.16,.23)*(.7+ray.y*.35+phase);
+          vec3 water=vec3(.009,.067,.108)*(.94+ray.y*.52)+daylight*vec3(.012,.16,.23)*(.7+ray.y*.35+phase);
           // Wind-ruffled Snell window and total internal reflection beyond
           // the critical angle. The sky itself must not leak through at depth.
           if (surface<range) {
@@ -83,30 +85,51 @@ export class AtmospherePass extends ShaderPass {
             float wave=noise(vec3(q,uTime*.32))+noise(vec3(q.yx*1.62,-uTime*.23));
             float focus=exp(-abs(wave-1.)*16.)*exp(-bottomDepth*.055)*uSunPower;
             // A broad survey lamp reveals nearby rock below the photic zone.
-            float lamp=exp(-3.*dot(vUv-.5,vUv-.5))/(1.+path*path*.000027);
+            float lamp=exp(-3.*dot(vUv-.5,vUv-.5))/(1.+path*path*.0000038);
             float hot=smoothstep(.32,1.1,color.r-color.b);
-            color*=mix(vec3(.31,.69,.8)*(.35+daylight+focus*2.)+lamp*1.35,vec3(1.),hot);
+            color*=mix(vec3(.31,.69,.8)*(.65+daylight+focus*2.)+lamp*4.2,vec3(1.),hot);
+            color+=vec3(.052,.098,.114)*lamp*(1.-hot);
           }
-          vec3 transmit=exp(-path*vec3(.013,.0065,.005));
+          vec3 transmit=exp(-path*vec3(.0039,.0021,.00165));
           vec3 result=mix(water,color,transmit);
-          // Integrate moving shafts along the submerged part of the ray.
-          if (daylight>.01) {
-            float beams=0.;
-            for(int i=0;i<6;i++) {
-              vec3 s=ray*min(110.,path)*(float(i)+.5)/6.;
-              vec2 uv=uCamera.xz+s.xz+sun.xz*(uDiveDepth-s.y)/sun.y;
-              beams+=smoothstep(.42,.82,noise(vec3(uv*.081,uTime*.15)));
+          // March only in water, stopping at the first rock or the surface.
+          // Project the refracted light path back onto the moving wave field.
+          float stepLen=min(path,1100.)/float(uSteps);
+          float jitter=hash(vec3(floor(gl_FragCoord.xy),4.));
+          vec3 volume=vec3(0.);
+          for(int i=0;i<16;i++){
+            if(i>=uSteps)break;
+            float d=(float(i)+.32+.36*jitter)*stepLen;
+            vec3 s=uCamera+ray*d;
+            float depth=uDiveDepth-ray.y*d;
+            vec2 uv=s.xz+sun.xz*depth/sun.y;
+            float swell=noise(vec3(uv*.012,uTime*.064));
+            float lens=noise(vec3(uv*.036+swell*1.75,uTime*.14));
+            float shafts=smoothstep(.41,.86,lens)*(.28+swell);
+            float sediment=noise(vec3(s.xz*.016,s.y*.022+uTime*.14));
+            float light=uSunPower*exp(-depth*.0034)*(.16+shafts*2.4);
+            if(uShadowReady>.5){
+              vec3 sc=(uShadowMatrix*vec4(s,1.)).xyz;
+              if(all(greaterThan(sc,vec3(0.)))&&all(lessThan(sc,vec3(1.))))
+                light*=.15+.85*texture(tSunShadow,sc-vec3(0.,0.,.0003));
             }
-            result+=vec3(.03,.16,.19)*daylight*beams/6.*(1.-exp(-path*.025))*(.28+phase);
+            vec3 offset=s-uSubseaVent.xyz;
+            float glow=uSubseaVent.w*exp(-dot(offset,offset)*.00013);
+            vec3 scatter=vec3(.065,.38,.56)*light*(.56+phase)
+              +vec3(.72,.135,.025)*glow;
+            volume+=scatter*(.45+sediment)*exp(-d*.0028)*stepLen*.0038;
           }
-          return result;
+          return result+volume;
         }
         void main() {
           float depth = texture2D(tDepth, vUv).r;
           vec3 view = viewAt(vUv, depth);
           float distanceToSurface = length(view);
           vec3 direction = normalize((uCameraWorld * vec4(view, 0.)).xyz);
-          if (uDiveDepth>0.) {
+          // Signed depth keeps lighting continuous across the interface.
+          // Upward rays clear first; downward rays retain the water tint.
+          float wet=smoothstep(-9.,7.,uDiveDepth-direction.y*4.);
+          if (wet>=1.) {
             gl_FragColor=vec4(submerged(direction,distanceToSurface),1.);
             return;
           }
@@ -182,6 +205,7 @@ export class AtmospherePass extends ShaderPass {
           float gr = (length(ghost)-.09)*90.;
           flare += exp(-gr*gr)*.008;
           col += uSunColor * flare * shafts;
+          if(wet>0.) col=mix(col,submerged(direction,distanceToSurface),wet);
           gl_FragColor = vec4(col,1.);
         }
       `,

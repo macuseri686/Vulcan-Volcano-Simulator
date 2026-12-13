@@ -4,6 +4,18 @@ import { fissureTrace, formationHeight, volcanoHeight } from './terrainMath'
 import { activeFissures, fissureBudget, fissureFeeds, fissureRunout, fissureSources, fractureLines, fissureSection, riftRelief } from './fissure'
 
 describe('formation', () => {
+  it('keeps the dome and growing seamount continuous across the vent',()=>{
+    for (const kind of ['dome','submarine'] as const) {
+      const type=TYPE_BY_ID[kind],params=typeDefaults(kind)
+      for (const p of [.25,.54,.75,1]) {
+        const h=formationHeight(type,params,0,0,p)
+        for (let i=0;i<16;i++) {
+          const a=i*Math.PI/8
+          expect(Math.abs(formationHeight(type,params,.01*Math.cos(a),.01*Math.sin(a),p)-h)).toBeLessThan(1)
+        }
+      }
+    }
+  })
   it('has a broad crater floor without an angular singularity at the vent', () => {
     const type = TYPE_BY_ID.strato
     const params = typeDefaults(type.id)

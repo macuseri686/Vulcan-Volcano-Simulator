@@ -39,7 +39,7 @@ export class RiftMelt {
       vertexShader:lavaVertex,fragmentShader:lavaFragment,fog:true,
       uniforms:{...THREE.UniformsLib.fog,uTime:{value:0},uLake:{value:0},uHeat:{value:1},
         uReveal:{value:1},uTemperature:{value:1170},uRadiance:{value:1},uDaylight:{value:1},
-        uBasaltField:{value:1},uSeed:{value:4}},
+        uBasaltField:{value:1},uSeed:{value:4},uWaterline:{value:-1e6}},
     }))
     this.mesh.frustumCulled=false
     this.mesh.visible=false

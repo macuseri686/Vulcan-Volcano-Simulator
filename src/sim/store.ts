@@ -144,7 +144,7 @@ export const actions = {
     // Each specimen is normally surveyed on its characteristic ground — a
     // shield on the ocean, a fissure swarm in a rift, a maar on a plateau.
     // The site dial can still be moved afterwards.
-    const keepSite = state.envId==='fault' || (state.envId==='ocean' && kind==='fissure')
+    const keepSite = (state.envId==='fault' && kind!=='submarine') || (state.envId==='ocean' && kind==='fissure')
     const site = ENV_BY_ID[keepSite ? state.envId : t.site]
     const moved = !!site && state.envId !== site.id
     if (moved) {

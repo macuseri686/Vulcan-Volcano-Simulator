@@ -82,7 +82,11 @@ The vendored textures, HDRIs, terrain windows, trees and audio live in `public/a
 | **View** | Auto-orbit, free camera, time of day, render quality and adaptive resolution |
 | **Guide** | Field guide, keyboard shortcuts and credits |
 
-Drag to orbit, scroll to zoom and right-drag to pan. Outside free-camera mode the shortcuts are `F` form, `E` erupt, `R` reset and `Esc` close overlays. Press `C` for free camera: `WASD` moves horizontally, `Q`/`E` down/up and `Shift` moves faster.
+Drag to orbit, scroll to zoom and right-drag to pan. Outside free-camera mode the shortcuts are `F` form, `E` erupt, `R` reset and `Esc` close overlays. Press `C` for free camera: drag to look around in place, `WASD` moves horizontally, `Q`/`E` down/up and `Shift` moves faster.
+
+On Open Ocean, Submarine Volcano and Fissure Field start with **View → Follow submerged vent** enabled. Uncheck it for an above-water overview, or use the free camera to cross the waterline manually.
+
+Fault Line uses the Parkfield segment of the San Andreas (UCERF3 section 32, via the [GEM Global Active Faults Database](https://github.com/GEMScienceTools/gem-global-active-faults)). The survey centre and fissure strike follow this regional trace; small joints and branches are simulated. After changing a survey window, regenerate its sky-visibility map with `npm run bake:ao -- fault` (omit the site name to bake all seven).
 
 Conditions are locked while formation or an eruption is playing. Loading an archetype also moves the site to that volcano's characteristic ground — a shield to the open ocean, a fissure swarm to a rift, a maar to a basalt plateau.
 

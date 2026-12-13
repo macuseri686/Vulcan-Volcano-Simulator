@@ -67,7 +67,7 @@ export const FORMATION_STAGES: Record<VolcanoKind, FormationStage[]> = {
   submarine: [
     { start: 0, label: 'Magma reaching the seafloor', explanation: 'Submarine volcanism begins at a seafloor vent; water pressure and depth control fragmentation.' },
     { start: .1, label: 'Pillow lobes budding and quenching', explanation: 'Water chills a basalt skin. Fresh lava breaks through it to form successive rounded pillows and rubble.' },
-    { start: .72, label: 'Pillow pile growing toward the surface', explanation: 'The seamount grows by accumulated lava. Steam bursts are shown only if lava actually reaches shallow water.' },
+    { start: .70, label: 'New island · lava spilling over the rim', explanation: 'As the rim rises clear of the waves, basalt spills down the exposed flanks and quenches at the shore.' },
   ],
   fissure: [
     { start: 0, label: 'Extension opening a dike-fed fissure', explanation: 'A magma-filled dike propagates through fractures; vents open along a line rather than one summit.' },

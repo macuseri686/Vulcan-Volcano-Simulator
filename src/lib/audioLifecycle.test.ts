@@ -46,17 +46,19 @@ class Node {
   disconnect() {}
 }
 class Context {
+  filters: Node[] = []
+  gains: Node[] = []
   state = 'suspended'
   currentTime = 0
   sampleRate = 8000
   destination = new Node()
-  createGain() { return new Node() }
-  createBiquadFilter() { return new Node() }
+  createGain() { const gain=new Node(); this.gains.push(gain); return gain }
+  createBiquadFilter() { const filter=new Node(); this.filters.push(filter); return filter }
   createDynamicsCompressor() { return new Node() }
   createWaveShaper() { return new Node() }
   createBuffer(_channels: number, length: number) {
     const data = new Float32Array(length)
-    return { getChannelData: () => data }
+    return { length, getChannelData: () => data }
   }
   createBufferSource() { return Object.assign(new Node(), { playbackRate: new Parameter(), start: calls.steamStart, stop() {} }) }
   async resume() { this.state = 'running' }
@@ -84,6 +86,46 @@ afterEach(async () => {
 })
 
 describe('sound controls and lifecycle', () => {
+  it('sustains steam across repeated arrivals and fades without restarting',async()=>{
+    const audio=await import('./audio')
+    await audio.enableAudio()
+    const arrivals={...state,distance:800,surfaceBubbles:1}
+    audio.updateVolcanoAudio({...arrivals,diveDepth:50})
+    const submergedStarts=calls.steamStart.mock.calls.length
+    audio.updateVolcanoAudio({...arrivals,surfaceBubbles:0})
+    expect(calls.steamStart).toHaveBeenCalledTimes(submergedStarts)
+    for(let i=0;i<10;i++){
+      created.currentTime+=2.5
+      audio.updateVolcanoAudio(arrivals)
+    }
+    const steam=created.gains.at(-1)!.gain
+    const full=steam.value
+    expect(full).toBeGreaterThan(0)
+    audio.updateVolcanoAudio({...arrivals,surfaceBubbles:.25})
+    expect(steam.value).toBeCloseTo(full*.5)
+    audio.updateVolcanoAudio({...arrivals,diveDepth:10})
+    expect(steam.value).toBe(0)
+    audio.updateVolcanoAudio(arrivals)
+    expect(steam.value).toBe(full)
+    audio.resetVolcanoAudio()
+    expect(steam.value).toBe(0)
+    expect(calls.steamStart).toHaveBeenCalledTimes(submergedStarts+1)
+  })
+  it('muffles scene audio on a dive and restores it without restarting the hydrophone',async()=>{
+    const audio=await import('./audio')
+    await audio.enableAudio()
+    audio.updateVolcanoAudio(state)
+    const scene=created.filters.find(filter=>filter.frequency.value===20000)!
+    const dive={...state,diveDepth:400,bubbles:.7}
+    audio.updateVolcanoAudio(dive)
+    expect(scene.frequency.value).toBeLessThan(1000)
+    const starts=calls.steamStart.mock.calls.length
+    expect(starts).toBeGreaterThan(0)
+    audio.updateVolcanoAudio(state)
+    expect(scene.frequency.value).toBe(20000)
+    audio.updateVolcanoAudio(dive)
+    expect(calls.steamStart).toHaveBeenCalledTimes(starts)
+  })
   it('plays the steam cue only when audible and never replays a missed release', async () => {
     const audio = await import('./audio')
     audio.steamRelease()

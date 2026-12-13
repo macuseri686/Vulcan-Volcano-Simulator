@@ -8,6 +8,8 @@ import { clamp, mulberry32, smoothstep, GLSL_NOISE } from '../lib/noise'
 import { FOREST_GROUND_GLSL } from './forestGround'
 import { lavaVertex, lavaFragment } from './lavaSurface'
 import type { Terrain } from './terrain'
+import { TERRAIN_SEGMENTS } from './terrainLayout'
+import { rimRadius } from '../sim/submarine'
 import { lavaRadiance } from '../sim/lighting'
 import { linkDaylight } from './daylight'
 import { rockGeometry } from './rockGeometry'
@@ -19,8 +21,7 @@ type Clast = {
   kind: FormationProcess; x0: number; z0: number; y0: number; x1: number; z1: number
   age: number; flight: number; peak: number; size: number; spin: number
 }
-type Puff = { x: number; z: number; y: number; vx: number; vz: number; age: number; life: number; size: number; bubble: boolean; fume?: boolean; groundHugging?: boolean }
-type Extrusion = { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshStandardMaterial>; event: FormationEvent; x: number; z: number; size: number }
+type Puff = { x: number; z: number; y: number; vx: number; vz: number; age: number; life: number; size: number; fume?: boolean; steam?: boolean; groundHugging?: boolean }
 
 /** Visible transport and emplacement during a compressed geological history.
  * Fixed pools + ground-texture draping keep formation off the mesh-build path.
@@ -31,11 +32,14 @@ export class FormationSystem {
   private env!: EnvironmentDef
   private flows: Flow[] = []
   private collapseDustBudget = 0
-  private extrusions: Extrusion[] = []
   private groundwater: THREE.Mesh | null = null
   private particles: Clast[] = []
   private puffs: Puff[] = []
   private smokeActivity = 0
+  private steamBudget=0
+  private shoreClock=0
+  private contacts:{x:number,z:number}[]=[]
+  get steamActivity(){return Math.min(1,this.puffs.filter(p=>p.steam).length/45)}
   /** Smoothed 0..1 presence of visible smoke/steam/ash puffs. */
   get activity() { return this.smokeActivity }
   private flowDischarge = 0
@@ -115,7 +119,8 @@ export class FormationSystem {
       fragmentShader: `#include <fog_pars_fragment>
         varying float vAlpha; uniform vec3 uColor;
         void main(){float r=length(gl_PointCoord-.5);if(r>.5)discard;
-          gl_FragColor=vec4(uColor,vAlpha*(1.0-smoothstep(.05,.5,r)));
+          vec3 tint=vAlpha<0. ? vec3(.78,.84,.87) : uColor;
+          gl_FragColor=vec4(tint,abs(vAlpha)*(1.0-smoothstep(.05,.5,r)));
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
           #include <fog_fragment>
@@ -136,20 +141,11 @@ export class FormationSystem {
     this.terrain.resetDeposits()
     this.random = mulberry32(4817)
     this.budgets = FORMATION_EVENTS[type.id].map(() => 0)
-    this.lavaEvents = type.id === 'caldera' ? [] : lavaEpisodes(type.id)
+    // In deep water basalt quenches at the source instead of spreading
+    // into the wide incandescent sheets used on exposed rift floors.
+    this.lavaEvents = type.id === 'caldera' || (type.id==='fissure' && env.id==='ocean') ? [] : lavaEpisodes(type.id)
     this.collapseDustBudget = 0
     this.lavaBuilt = this.lavaEvents.map(() => false)
-    for (const e of FORMATION_EVENTS[type.id]) {
-      if (e.process === 'extrusion') {
-        const size = type.profile.radius * .19
-        const x = Math.cos(e.angle) * size, z = Math.sin(e.angle) * size
-        const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 12),
-          new THREE.MeshStandardMaterial({ color: 0x58453a, emissive: 0xc92f08, emissiveIntensity: .1, roughness: 1, flatShading: true }))
-        mesh.rotation.set(.2, e.angle, .15)
-        this.group.add(mesh)
-        this.extrusions.push({ mesh, event: e, x, z, size })
-      }
-    }
     if (type.id === 'maar') {
       const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 12), new THREE.MeshBasicMaterial({
         color: 0x4796ba, transparent: true, opacity: .14, depthTest: false, depthWrite: false,
@@ -161,7 +157,7 @@ export class FormationSystem {
       this.group.add(mesh)
     }
     const smoke = this.smoke.material as THREE.ShaderMaterial
-    smoke.uniforms.uColor.value.set(type.id === 'maar' || type.id === 'submarine' ? 0xc7d5d6 : 0x81766c)
+    smoke.uniforms.uColor.value.set(type.id === 'maar' || type.id === 'submarine' || env.id==='ocean' ? 0xc7d5d6 : 0x81766c)
     this.group.visible = true
   }
 
@@ -178,6 +174,22 @@ export class FormationSystem {
 
   /** Route through the lowest connected spill on the visible current surface. */
   private routeFlow(event: FormationEvent): { x: number; z: number }[] {
+    if(this.type.id==='submarine'){
+      // Each pulse exploits a low saddle in a different sector of the rim.
+      // Route from the lip, not from the bottom of the open throat.
+      const height=(x:number,z:number)=>this.terrain.renderedHeight(x,z)
+      let lowest=Infinity,angle=event.angle
+      for(let i=-12;i<=12;i++){
+        const a=event.angle+i*.055,r=rimRadius(a)
+        const h=height(r*Math.cos(a),r*Math.sin(a))
+        if(h<lowest){lowest=h;angle=a}
+      }
+      const r=rimRadius(angle)
+      const lip={x:r*Math.cos(angle),z:r*Math.sin(angle)}
+      const reach=460+Math.max(0,event.start-.685)*5500
+      const path=fissureRunout(height,lip.x,lip.z,reach,angle)
+      return [{x:lip.x*.78,z:lip.z*.78},...path]
+    }
     if (this.type.id==='fissure') {
       const vent=this.vent(event)
       return fissureRunout((x,z)=>this.terrain.renderedHeight(x,z),vent.x,vent.z,this.type.profile.radius*.64)
@@ -237,6 +249,7 @@ export class FormationSystem {
       uMaxDepth: { value: Math.min(6, depth * .25) },
       uSheet: { value: broad ? 1 : 0 },
       uBasaltField: { value: rift ? 1 : 0 },
+      uWaterline: {value:this.env.water ? this.env.seaLevel+.25 : -1e6},
       tForestGround: { value: this.terrain.forestSurfaceTexture },
     }
     const material = new THREE.ShaderMaterial({
@@ -265,6 +278,7 @@ export class FormationSystem {
           'vec3 p = (vec3(vSurface.x,0.0,vSurface.z) - drift) * 0.055;')
         .replace('gl_FragColor = vec4(col, 1.0);', `
           float bed=forestGroundAt(vSurface.xz).x;
+          if(bed<=uWaterline) discard;
           // Enforce support per fragment as well as per vertex: even a triangle
           // straddling a newly cut mouth edge must not bridge empty air.
           float gap=vSurface.y-bed;
@@ -384,7 +398,7 @@ export class FormationSystem {
   }
 
   private makeFlow(event: FormationEvent, center: { x: number; z: number }[], feedOnly = false): Flow {
-    const width = this.type.profile.radius * (feedOnly ? .004 : this.type.id === 'shield' ? .05 : .03)
+    const width = this.type.profile.radius * (feedOnly ? .004 : this.type.id === 'shield' ? .05 : this.type.id==='submarine' ? .006 : .03)
     const ribbon = this.flowRibbon(center, width)
     // Split at terrain edges: sampling only ribbon vertices bridges ridges,
     // allowing the ground to intermittently occlude an otherwise active flow.
@@ -395,7 +409,8 @@ export class FormationSystem {
       uTime: { value: 0 }, uHeat: { value: 1 }, uReveal: { value: 0 },
       uRadiance: { value: 1 }, uTemperature: { value: 1140 }, uDaylight: { value: 1 },
       uLake: { value: 0 }, uSeed: { value: event.angle },
-      uBasaltField: { value: this.type.id==='fissure' ? 1 : 0 },
+      uBasaltField: { value: this.type.id==='fissure' || this.type.id==='submarine' ? 1 : 0 },
+      uWaterline: {value:this.env.water ? this.env.seaLevel+.25 : -1e6},
       tForestGround: { value: this.terrain.forestSurfaceTexture },
       uLift: { value: feedOnly ? 1.5 : Math.max(3, this.type.profile.height * .004) },
       uFrozen: { value: 0 }, uFade: { value: 1 },
@@ -411,7 +426,10 @@ export class FormationSystem {
       // being buried by the growing edifice and vanishing abruptly.
       fragmentShader: lavaFragment
         .replace('uniform float uSeed;', 'uniform float uSeed;\nuniform float uFade;')
-        .replace('gl_FragColor = vec4(col, 1.0);', 'gl_FragColor = vec4(col, uFade);')
+        .replace('void main()', `${FOREST_GROUND_GLSL}\nvoid main()`)
+        .replace('gl_FragColor = vec4(col, 1.0);', `
+          if(forestGroundAt(vSurface.xz).x<=uWaterline) discard;
+          gl_FragColor = vec4(col, uFade);`)
         .replace('vec3 n = vSurfaceNormal * inversesqrt(max(dot(vSurfaceNormal, vSurfaceNormal), 1e-12));',
           'vec3 surfaceCross=cross(dFdx(vSurface),dFdy(vSurface));vec3 n=surfaceCross*inversesqrt(max(dot(surfaceCross,surfaceCross),1e-12));if(n.y<0.0)n=-n;'),
     })
@@ -446,6 +464,45 @@ export class FormationSystem {
     flow.triangleCursor = 0
   }
 
+  // Follow the advancing footprint across the live shoreline. A broad sheet
+  // can reach water on both margins while its centreline is still dry.
+  private updateShoreSteam(dt:number){
+    this.shoreClock-=dt
+    if(this.shoreClock<=0){
+      this.shoreClock=.12
+      this.contacts.length=0
+      for(const flow of this.flows){
+        if(!flow.mesh.visible || flow.u.uHeat.value<.12 || !flow.rockSamples) continue
+        const pos=this.terrain.geometry.attributes.position
+        const sea=this.env.seaLevel+.25
+        for(const {id,arrival} of flow.rockSamples){
+          if(arrival>flow.u.uReveal.value-.02) break
+          const h=pos.getY(id)-sea
+          if(h<=0) continue
+          const sector=id%TERRAIN_SEGMENTS
+          for(const j of [id-TERRAIN_SEGMENTS,id+TERRAIN_SEGMENTS,
+            sector===0 ? id+TERRAIN_SEGMENTS-1 : id-1, sector===TERRAIN_SEGMENTS-1 ? id-sector : id+1]){
+            if(j<0 || j>=pos.count || pos.getY(j)>sea) continue
+            const t=h/(h+sea-pos.getY(j))
+            this.contacts.push({x:pos.getX(id)*(1-t)+pos.getX(j)*t,z:pos.getZ(id)*(1-t)+pos.getZ(j)*t})
+            break
+          }
+        }
+      }
+    }
+    if(!this.contacts.length) return
+    const island=this.type.id==='submarine'
+    this.steamBudget+=dt*Math.min(island ? 14 : 42,11+this.contacts.length)
+    while(this.steamBudget>=1){
+      this.steamBudget--
+      if(this.puffs.length>=512) { this.steamBudget=0; break }
+      const {x,z}=this.contacts[Math.floor(this.random()*this.contacts.length)]
+      if(island && Math.hypot(x,z)<120) continue
+      this.puffs.push({x,z,y:this.env.seaLevel+5,age:0,life:island ? 2+this.random() : 4+this.random()*3,
+        size:(island ? .33 : 1)*(84+this.random()*92),vx:13+this.random()*18,vz:this.random()*22-11,steam:true,fume:true})
+    }
+  }
+
   private emitLavaFume(flow: Flow) {
     if (this.puffs.length >= 512) return
     const geometry = flow.mesh.geometry, pos = geometry.getAttribute('position')
@@ -456,75 +513,70 @@ export class FormationSystem {
       if (coverage && coverage.getX(i) < .5) continue
       if ((arrival ? arrival.getX(i) : uv.getY(i)) > flow.u.uReveal.value - .03) continue
       const x = pos.getX(i), z = pos.getZ(i)
+      if(this.env.water && this.terrain.renderedHeight(x,z)<=this.env.seaLevel) continue
       this.puffs.push({ x, z, y: this.terrain.renderedHeight(x, z) + 8,
         vx: 6 + this.random() * 10, vz: -4 + this.random() * 8,
-        age: 0, life: 5 + this.random() * 2, size: 30 + this.random() * 25, bubble: false, fume: true })
+        age: 0, life: 5 + this.random() * 2, size: 30 + this.random() * 25, fume: true })
       return
     }
   }
 
-  private spawn(event: FormationEvent) {
+  private spawn(event: FormationEvent,progress:number) {
     const random = this.random
     const vent = this.vent(event)
     if (this.type.id==='fissure') {
-      const p=this.terrain.progressValue
+      const p=progress
       const sources=fieldAt(this.env.id).sources.filter(v=>v.focus===event.vent && v.start<=p && p<v.end)
       const source=sources[Math.floor(random()*sources.length)]
       if (!source) return
       // Sample along the open slot so the curtain has no picket-fence gaps.
       vent.z=source.z+(random()-.5)*(source.principal && p>.5 ? 24 : 68)
       vent.x=fissureTrace(vent.z,this.env.id)
+      vent.y=this.terrain.renderedHeight(vent.x,vent.z)
     }
-    const angle = random() * Math.PI * 2
     const kind = event.process
+    if(this.type.id==='shield' && this.env.water && vent.y<=this.env.seaLevel) return
     const radius = this.type.profile.radius
     const fall = kind === 'extrusion'
-    const pillow = kind === 'pillow'
-    const jet = kind === 'lava' || kind === 'tephra'
+    const pillow = kind==='lava' && this.env.water && vent.y<this.env.seaLevel-20
+    const angle = random()*Math.PI*2
+    const jet = !pillow && (kind === 'lava' || kind === 'tephra')
       ? formationJetShape(kind, this.type.id, radius, this.type.profile.crater, this.type.profile.height, random) : null
-    const distance = jet ? jet.distance
+    const distance = pillow ? 12*Math.sqrt(random()) : jet ? jet.distance
       : kind === 'steam-blast' ? this.type.profile.crater * (1.1 + random() * 1.5)
-      : radius * (pillow ? .08 + random() * .7 : fall ? .45 + random() * .6 : .16 + random() * .75)
+      : radius * (fall ? .45 + random() * .6 : .16 + random() * .75)
     const sourceRadius = jet ? Math.max(3, this.type.profile.crater * .025) * Math.sqrt(random()) : 0
     const sourceAngle = random() * Math.PI * 2
     const x0 = fall ? Math.cos(angle) * radius * .25 : vent.x + Math.cos(sourceAngle) * sourceRadius
     const z0 = fall ? Math.sin(angle) * radius * .25 : vent.z + Math.sin(sourceAngle) * sourceRadius
     const particle: Clast = {
-      kind, x0, z0, y0: this.terrain.renderedHeight(x0, z0) + (fall ? 30 : 12),
+      kind:pillow ? 'pillow' : kind, x0, z0, y0: this.terrain.renderedHeight(x0, z0) + (fall ? 30 : 12),
       x1: vent.x + Math.cos(angle) * distance, z1: vent.z + Math.sin(angle) * distance,
-      age: 0, flight: pillow ? .6 : fall ? 1.8 : 1.1 + random() * .7,
+      age: 0, flight: pillow ? 1.4 : fall ? 1.8 : 1.1 + random() * .7,
       peak: jet ? jet.peak
         : kind === 'steam-blast' ? 120 + random() * 220 : fall || pillow ? 0 : this.type.profile.height * (.25 + random() * .45) + 100,
-      size: jet ? jet.size : pillow ? radius * (.008 + random() * .009) : fall ? 16 + random() * 25 : 8 + random() * 16,
+      size: pillow ? 1.4+random()*3.6 : jet ? jet.size : 8 + random() * 16,
       spin: random() * 8,
     }
     if (this.particles.length < this.capacity) this.particles.push(particle)
-    if (pillow) {
-      particle.x0 = particle.x1
-      particle.z0 = particle.z1
-      if (this.env.water && vent.y < this.env.seaLevel - 20) {
-        this.addPuff(vent.x, vent.z, vent.y, 0, 0, true)
-      } else this.addPuff(vent.x, vent.z, vent.y, 20, 20, false)
-    }
     if (kind === 'steam-blast' || (kind === 'tephra' && this.type.id === 'caldera')) {
       const speed = kind === 'steam-blast' ? 240 + random() * 250 : 450 + random() * 350
-      this.addPuff(vent.x, vent.z, vent.y, Math.cos(angle) * speed, Math.sin(angle) * speed, false)
+      this.addPuff(vent.x, vent.z, vent.y, Math.cos(angle) * speed, Math.sin(angle) * speed)
       if (this.type.id==='caldera' && this.puffs.length)
         this.puffs[this.puffs.length-1].groundHugging=true
     }
   }
 
-  private addPuff(x: number, z: number, y: number, vx: number, vz: number, bubble: boolean) {
+  private addPuff(x: number, z: number, y: number, vx: number, vz: number) {
     if (this.puffs.length >= 512) return
-    this.puffs.push({ x, z, y, vx, vz, bubble, age: 0, life: bubble ? 4 : 5,
-      size: bubble ? 9 : 80 + this.random() * 90 })
+    this.puffs.push({ x, z, y, vx, vz, age: 0, life: 5, size: 80 + this.random() * 90 })
   }
 
   fractureDust(x:number,z:number) {
     for (let i=0;i<4 && this.puffs.length<512;i++) {
       this.puffs.push({x,z,y:this.terrain.renderedHeight(x,z),vx:(this.random()-.5)*33,
         vz:(this.random()-.5)*24,age:0,life:1.2+this.random()*1.6,
-        size:26+this.random()*37,bubble:false,groundHugging:true})
+        size:26+this.random()*37,groundHugging:true})
     }
   }
 
@@ -548,9 +600,15 @@ export class FormationSystem {
     for (let i = 0; i < events.length; i++) {
       const e = events[i], local = eventProgress(e, progress)
       if (progress < e.start || progress >= e.end || e.process === 'collapse' || e.process === 'fracture' || e.process === 'resurgence') continue
-      const rate = formationClastRate(e.process, this.type.id)
+      if (e.process==='pillow') {
+        // The connected seamount flow mesh carries these episodes.
+        this.surfaceHeat=Math.max(this.surfaceHeat,Math.sin(local*Math.PI))
+        this.flowDischarge=this.surfaceHeat
+        continue
+      }
+      const rate = this.env.id==='ocean' && e.process==='lava' ? 33 : formationClastRate(e.process, this.type.id)
       this.budgets[i] += dt * rate * (e.process === 'lava' ? .6 : .4 + .6 * Math.sin(local * Math.PI) ** 2)
-      for (let n = 0; n < 20 && this.budgets[i] >= 1; n++, this.budgets[i]--) this.spawn(e)
+      for (let n = 0; n < 20 && this.budgets[i] >= 1; n++, this.budgets[i]--) this.spawn(e,progress)
     }
     for (const flow of this.flows) {
       // Resolve terrain intersections incrementally ahead of the episode;
@@ -582,8 +640,10 @@ export class FormationSystem {
       const deposited = smoothstep(.2, 1, eventProgress(flow.event, life.progress))
       const increment = deposited - (flow.deposited ?? 0)
       if (!flow.feedOnly && (increment > .002 || deposited >= 1 && !flow.frozen)) {
-        const width = this.type.profile.radius * (this.type.id === 'shield' ? .05 : .03)
-        for (const pt of flow.center) this.terrain.addDeposit(pt.x, pt.z, 9 * increment, width * 1.5)
+        if(this.type.id!=='submarine'){
+          const width = this.type.profile.radius * (this.type.id === 'shield' ? .05 : .03)
+          for (const pt of flow.center) this.terrain.addDeposit(pt.x, pt.z, 9 * increment, width * 1.5)
+        }
         flow.deposited = deposited
         flow.frozen = deposited >= 1
       }
@@ -652,18 +712,11 @@ export class FormationSystem {
         pos.needsUpdate = true
       }
     }
-    for (const lobe of this.extrusions) {
-      const local = eventProgress(lobe.event, progress)
-      lobe.mesh.visible = progress >= lobe.event.start && progress < lobe.event.end + .09
-      const growth = smoothstep(0, .8, local)
-      const weld = 1 - smoothstep(lobe.event.end, lobe.event.end + .09, progress)
-      lobe.mesh.scale.set(lobe.size * (.45 + .55 * growth), lobe.size * (.25 + .8 * growth) * weld, lobe.size * (.7 + .3 * growth))
-      lobe.mesh.position.set(lobe.x, this.terrain.renderedHeight(lobe.x, lobe.z) - lobe.size * .22, lobe.z)
-      lobe.mesh.material.emissiveIntensity = .2 * (1 - local)
-      if (lobe.mesh.visible) {
-        this.flowDischarge = Math.max(this.flowDischarge, (1 - local) * 0.7)
-        this.surfaceHeat = Math.max(this.surfaceHeat, 1 - local)
-      }
+    for (const e of events) {
+      if (e.process!=='extrusion' || progress<e.start || progress>=e.end) continue
+      const activity=1-eventProgress(e,progress)
+      this.flowDischarge=Math.max(this.flowDischarge,activity*.7)
+      this.surfaceHeat=Math.max(this.surfaceHeat,activity)
     }
     if (this.groundwater) this.groundwater.visible = progress > .03 && progress < .78
     if (this.type.id === 'caldera' && progress >= .59 && progress < .86) {
@@ -671,10 +724,11 @@ export class FormationSystem {
       for (let i=0;i<8 && this.collapseDustBudget>=1;i++,this.collapseDustBudget--) {
         const a=this.random()*Math.PI*2
         const {x,z}=calderaBoundaryPoint(this.type.profile.crater,a,.88+this.random()*.13)
-        this.addPuff(x,z,this.terrain.renderedHeight(x,z),Math.cos(a)*90,Math.sin(a)*90,false)
+        this.addPuff(x,z,this.terrain.renderedHeight(x,z),Math.cos(a)*90,Math.sin(a)*90)
         if (this.puffs.length) this.puffs[this.puffs.length-1].groundHugging=true
       }
     }
+    if(this.env.water) this.updateShoreSteam(dt)
     this.updateClasts(dt)
     this.updatePuffs(dt, pointScale)
     // Audio follows the visible plumes: smooth the live puff population.
@@ -700,10 +754,11 @@ export class FormationSystem {
       const y = pillow ? ground + c.size * .35
         : c.kind === 'extrusion' ? ground + c.size * .6
           : Math.max(ground + c.size * .4, c.y0 * (1 - t) + target * t + 4 * c.peak * t * (1 - t))
-      const size = c.size * (pillow ? smoothstep(0, .55, c.age) : 1 - smoothstep(c.flight + .5, c.flight + 1.4, c.age))
+      const size = c.size * (pillow ? smoothstep(0, .32, c.age)*(1-smoothstep(11,16,c.age)) : 1 - smoothstep(c.flight + .5, c.flight + 1.4, c.age))
       const heat = this.type.id === 'caldera' ? 0 : formationClastHeat(c.kind, c.age, c.flight)
       this.dummy.position.set(x, y, z)
-      this.dummy.rotation.set(c.spin + t * 4, c.spin * .8, t * 5)
+      if (pillow) this.dummy.rotation.set(.13*Math.sin(c.spin),c.spin,0)
+      else this.dummy.rotation.set(c.spin + t * 4, c.spin * .8, t * 5)
       this.dummy.scale.set(size * (pillow ? 1.35 : 1), size * (pillow ? .6 : .8), size)
       if ((c.kind === 'lava' || c.kind === 'tephra') && t < 1) {
         // Molten spatter stretches along its flight, with irregular crusted
@@ -737,15 +792,15 @@ export class FormationSystem {
       p.age += dt
       if (p.age > p.life) { this.puffs.splice(i, 1); continue }
       p.x += p.vx * dt; p.z += p.vz * dt
-      if (p.fume) p.y = Math.max(p.y + dt * 28, this.terrain.renderedHeight(p.x, p.z) + 12)
+      if (p.fume) p.y = Math.max(p.y + dt * (p.steam ? 74 : 28), this.terrain.renderedHeight(p.x, p.z) + 12)
       const y = p.groundHugging ? this.terrain.renderedHeight(p.x,p.z)+p.size*.25
-        : p.fume ? p.y : p.bubble ? Math.min(this.env.seaLevel, p.y + p.age * 180)
+        : p.fume ? p.y
         : Math.max(p.y, this.terrain.renderedHeight(p.x, p.z)) + p.size * .22 + p.age * 24
       this.puffPositions.set([p.x, y, p.z], count * 3)
-      this.puffSizes[count] = p.size * (1 + p.age * (p.bubble ? .1 : .7))
+      this.puffSizes[count] = p.size * (1 + p.age * .7)
       this.puffAlphas[count] = p.fume
-        ? .16 * smoothstep(0, .55, p.age) * (1 - smoothstep(p.life * .4, p.life, p.age))
-        : (1 - p.age / p.life) * (p.bubble ? .5 : .55)
+        ? (p.steam ? -.38 : .16) * smoothstep(0, .55, p.age) * (1 - smoothstep(p.life * .4, p.life, p.age))
+        : (1 - p.age / p.life) * .55
       count++
     }
     this.smoke.geometry.setDrawRange(0, count)
@@ -760,7 +815,6 @@ export class FormationSystem {
     for (const c of this.particles) c.age = 2
     this.updateClasts(0)
     this.puffs = this.puffs.filter(p => p.fume)
-    for (const lobe of this.extrusions) lobe.mesh.visible = false
     if (this.groundwater) this.groundwater.visible = false
   }
 
@@ -780,10 +834,11 @@ export class FormationSystem {
       const light = this.lights[index++]
       const point = flow.center[Math.floor(clamp(flow.u.uReveal.value * .6, 0, 1) * (flow.center.length - 1))]
       light.position.set(point.x, this.terrain.renderedHeight(point.x, point.z) + 30, point.z)
+      if(this.env.water && light.position.y<=this.env.seaLevel+30) continue
       light.intensity = thermal.power * flow.u.uFade.value * 1.5e5
       source.position.copy(light.position)
-      source.power = thermal.power * flow.u.uFade.value
-      source.radius = Math.max(50, this.type.profile.radius * .03)
+      source.power = thermal.power * flow.u.uFade.value * (this.type.id==='submarine' ? .22 : 1)
+      source.radius = this.type.id==='submarine' ? 65 : Math.max(50, this.type.profile.radius * .03)
     }
     if (this.group.visible && this.clastLightPower > .001 && index < this.lights.length) {
       const light = this.lights[index], source = this.heatSources[index]
@@ -796,18 +851,19 @@ export class FormationSystem {
   }
 
   clear() {
+    this.contacts.length=this.steamBudget=this.shoreClock=0
     this.flowDischarge = 0
     this.surfaceHeat = 0
     for (const light of this.lights) light.intensity = 0
     for (const source of this.heatSources) source.power = 0
     this.clastLightPower = 0
     this.group.visible = false
-    for (const mesh of [...this.flows.map(f => f.mesh), ...this.extrusions.map(l => l.mesh), ...(this.groundwater ? [this.groundwater] : [])]) {
+    for (const mesh of [...this.flows.map(f => f.mesh), ...(this.groundwater ? [this.groundwater] : [])]) {
       this.group.remove(mesh)
       mesh.geometry.dispose()
       ;(mesh.material as THREE.Material).dispose()
     }
-    this.flows = []; this.extrusions = []; this.groundwater = null; this.particles = []; this.puffs = []
+    this.flows = []; this.groundwater = null; this.particles = []; this.puffs = []
     this.smokeActivity = 0
     this.clasts.count = 0
     this.smoke.geometry.setDrawRange(0, 0)

@@ -10,6 +10,7 @@ import { craterRotation } from './craterOrientation'
 import { depositionFraction } from './formation'
 import { calderaRadius, calderaVentDepth } from './calderaSequence'
 import { fissureHeight } from './fissure'
+import { submarineVent } from './submarine'
 
 /**
  * The map runs to the horizon and beyond. The outermost rings are dropped
@@ -369,7 +370,10 @@ export function formationHeight(
     case 'dome': {
       // Viscous lava piles up quickly over the vent, then the spine extrudes
       // and the talus apron grows around it.
-      const grow = depositionFraction(type.id, g, Math.min(u, 1) * .08)
+      const delay=Math.min(u,1)*.06
+      const mean=depositionFraction(type.id,g,delay)
+      const pulse=depositionFraction(type.id,g,delay,depositionalAngle)
+      const grow=mean+(pulse-mean)*.62*smoothstep(.02,.32,u)
       const front=.18+.98*Math.sqrt(grow)
       h = final * grow * (1-smoothstep(front,front+.21,u))
       break
@@ -377,7 +381,12 @@ export function formationHeight(
     case 'submarine': {
       // Most of the edifice is built underwater; only late in the sequence
       // does the summit break the surface.
-      h = final * Math.pow(depositionFraction(type.id, g, Math.min(u, 1) * .025, depositionalAngle), 1.25)
+      const delay=Math.min(u,1)*.025
+      const mean=depositionFraction(type.id,g,delay)
+      const pulse=depositionFraction(type.id,g,delay,depositionalAngle)
+      const vent=submarineVent(x,z)
+      h = (final+vent)*Math.pow(mean+(pulse-mean)*smoothstep(.025,.27,u),1.25)
+        -vent*smoothstep(.012,.094,g)
       break
     }
     case 'maar': {
@@ -542,7 +551,7 @@ export function volcanoHeight(
       // fronts, buried at their feet by fans of loose block talus.
       const a=(.8*x+.6*z)/Rv + .065*(depthVar-.5)
       const b=(.8*z-.6*x)/Rv + .062*(angWarp)
-      const blocks=ridged2(a*10,b*13,4,2.14,.56,161)-.5
+      const blocks=ridged2(a*6,b*8,4,2.14,.56,161)-.5
       const lobe=(dx:number,dz:number,w:number,l:number,top:number)=>{
         const d=Math.hypot((a-dx)/w,(b-dz)/l)+blocks*.07
         return top*(1-.23*Math.min(1,d*d))*(1-smoothstep(.62,1.17,d))
@@ -553,14 +562,13 @@ export function volcanoHeight(
       const apron=Math.max(0,toe-u)*.86*gully
       const spine=.14*Math.exp(-(((a+.04)/.18)**4+((b-.03)/.068)**2))
       h=H*(Math.max(crown+spine,Math.min(.76,apron)) +
-        (.11*blocks+.046*Math.sin(40*a+9*b+16*b*b+angWarp*4))*smoothstep(.8,.35,u))
+        (.075*blocks+.032*Math.sin(40*a+9*b+16*b*b+angWarp*4))*smoothstep(.8,.35,u))
       break
     }
     case 'submarine': {
       const core = Math.pow(Math.max(0, 1 - u), 1.05)
       h = H * core
-      h += H * 0.14 * Math.exp(-Math.pow(r / (Rv * 0.09), 2))
-      h -= H * 0.24 * Math.exp(-Math.pow(r / (Rv * 0.055), 2))
+      h -= submarineVent(x,z)
       h += H * 0.045 * fbm2(x * 0.0016, z * 0.0016, 3, 2, 0.5, 71) * core
       break
     }
@@ -603,6 +611,18 @@ export function terrainHeight(
 
 /** The crater excavates existing terrain too; regional gullies must not flute its inner walls. */
 export function summitGroundCorrection(env: EnvironmentDef, type: VolcanoType, x: number, z: number) {
+  if (type.id==='submarine' && Math.hypot(x,z)<560) {
+    return (baseHeight(env,0,0,type.profile.radius)-baseHeight(env,x,z,type.profile.radius))*
+      .86*(1-smoothstep(130,560,Math.hypot(x,z)))
+  }
+  if (type.id==='dome') {
+    // Viscous lobes fill pre-existing gullies rather than inheriting every
+    // ridge of the substrate. Retain the regional tilt on the outer talus.
+    const r=type.profile.radius
+    const fill=.82*(1-smoothstep(.24,.89,Math.hypot(x,z)/r))
+    if (!fill) return 0
+    return (baseHeight(env,0,0,r)-baseHeight(env,x,z,r))*fill
+  }
   if (type.id !== 'strato') return 0
   const weight = 1 - smoothstep(type.profile.crater * 1.1, type.profile.crater * 2.2, Math.hypot(x, z))
   if (!weight) return 0
