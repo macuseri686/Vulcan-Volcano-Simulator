@@ -11,6 +11,7 @@
     "typecheck": "vue-tsc --noEmit",
     "assets": "node scripts/fetch-assets.mjs",
     "dem": "node scripts/fetch-dem.mjs",
+    "bake:ao": "vite-node scripts/bake-ao.ts",
     "test": "vitest run"
   },
   "dependencies": {

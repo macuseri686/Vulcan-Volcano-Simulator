@@ -6,6 +6,8 @@ export const lavaVertex = /* glsl */ `
   attribute vec2 aMetric;
   attribute float aPhase;
   attribute float aShore;
+  attribute float aSupplyEnd;
+  varying float vSupplyEnd;
   uniform float uTime;
   uniform float uLake;
   varying vec2 vUv;
@@ -17,6 +19,7 @@ export const lavaVertex = /* glsl */ `
   void main() {
     vUv = uv;
     vPhase = aPhase;
+    vSupplyEnd = aSupplyEnd;
     vec3 p = position;
     if (uLake > 0.5) {
       float shore = smoothstep(0.0, 12.0, aShore);
@@ -46,6 +49,8 @@ export const lavaFragment = /* glsl */ `
   uniform float uTime;
   uniform float uHeat;
   uniform float uRadiance;
+  uniform float uBasaltField;
+  varying float vSupplyEnd;
   uniform float uTemperature;
   uniform float uDaylight;
   uniform float uReveal;
@@ -68,7 +73,8 @@ export const lavaFragment = /* glsl */ `
       stone(p * 4.31 - 7.7) * 0.12;
   }
   void main() {
-    float rev = clamp((uReveal - vPhase) / max(1.0 - vPhase, 0.001), 0.0, 1.0);
+    float finish = vSupplyEnd > 0.0 ? vSupplyEnd : 1.0;
+    float rev = clamp((uReveal - vPhase) / max(finish - vPhase, 0.001), 0.0, 1.0);
     float tip = rev - pow(abs(vUv.x - 0.5) * 2.0, 2.0) * 0.025;
     if (uLake < 0.5 && vUv.y > tip) discard;
     if (uLake > 0.5 && uReveal < 0.001) discard;
@@ -105,6 +111,20 @@ export const lavaFragment = /* glsl */ `
     vec3 cold = vec3(0.018, 0.016, 0.015) * (0.65 + grain) * uDaylight;
     // Real HDR radiance feeds bloom; dark plates still have a cool, rough skin.
     vec3 col = cold + incandescent * pow(max(melt, 0.0), 1.45) * uRadiance;
+    if (uBasaltField>.5) {
+      // Thin basalt skins over quickly. Orange channels and incandescent
+      // seams remain visible between large drifting rafts of cooled crust.
+      float skin=field(p*.16+warp*.6);
+      float exposed=1.0-smoothstep(.38,.59,skin+raft*.08);
+      float liquid=clamp(.1+exposed*.73+cracks*.37,0.0,1.0)*margin;
+      float supply=1.0;
+      if (vSupplyEnd>0.0) {
+        float cutoff=vSupplyEnd-.06+vUv.y*.12;
+        liquid=max(liquid,margin*(.34+.5*(1.0-smoothstep(.0,.045,tip-vUv.y))));
+        supply=1.0-smoothstep(cutoff,cutoff+.22,uReveal);
+      }
+      col=cold+vec3(3.8,.49,.018)*pow(liquid,1.65)*supply*uRadiance;
+    }
     // Shape-from-relief on close crust, not a perfectly flat printed sheet.
     vec3 view = normalize(cameraPosition - vSurface);
     float roughLight = clamp(dot(n, normalize(vec3(-0.4, 0.8, 0.3))), 0.0, 1.0);

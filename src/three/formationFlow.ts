@@ -143,12 +143,14 @@ export function lavaEpisodes(kind: VolcanoKind): LavaEpisode[] {
   // Space visible batches independently of the short geological source clocks.
   // Do not double every source: that crowded successive layers into flashes.
   // Caldera batches finish before roof collapse; other types use the full build.
-  const count = kind === 'caldera' ? 5 : 9
+  const count = kind === 'caldera' ? 5 : kind==='fissure' ? 8 : 9
   const lastStart = kind === 'caldera' ? .43 : .84
   const core = (LAVA_LAYER_SECONDS.spread + LAVA_LAYER_SECONDS.cool + LAVA_LAYER_SECONDS.black) / FORMATION_SECONDS
   return Array.from({ length: count }, (_, i) => {
-    const start = .045 + i / (count - 1) * (lastStart - .045)
-    const source = sources[Math.floor(i / (count - 1) * (sources.length - 1))]
+    const firstStart = kind==='fissure' ? sources[0].start+.03 : .045
+    const start = firstStart + i / (count - 1) * (lastStart - firstStart)
+    const active = kind==='fissure' ? sources.filter(e=>e.start+.03<=start && e.end>start+.04) : sources
+    const source = kind==='fissure' ? active[i%active.length] : sources[Math.floor(i / (count - 1) * (sources.length - 1))]
     return { ...source, start, end: start + core,
       pooling: start < .5 || i % 3 !== 2 }
   })

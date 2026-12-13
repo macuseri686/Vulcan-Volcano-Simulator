@@ -55,6 +55,8 @@ function bridgeFor(s: VolcanoScene): SceneBridge {
       s.start()
       s.setAtmosphere(state.weather, state.fogDensity, state.fogColor)
       s.setAutoOrbit(state.autoOrbit)
+      s.setShowChamber(state.showChamber)
+      s.setDive(state.dive)
       s.setRoam(state.roam)
     },
     setScene(kind, env, params) {
@@ -84,6 +86,12 @@ function bridgeFor(s: VolcanoScene): SceneBridge {
     setAutoOrbit(on) {
       s.setAutoOrbit(on)
     },
+    setShowChamber(on) {
+      s.setShowChamber(on)
+    },
+    setDive(on) {
+      s.setDive(on)
+    },
     setRoam(on) {
       s.setRoam(on)
     },
@@ -108,7 +116,7 @@ onMounted(async () => {
         onPhase: (phase: Phase) => actions.setPhase(phase),
         onProgress: (p: number) => actions.setProgress(p),
         onTelemetry: (t) => actions.setTelemetry(t),
-        onEruptionEnd: () => actions.finishEruption(),
+        onEruptionEnd: runoutKm => actions.finishEruption(runoutKm),
         onResolutionScale: (scale) => { state.resolutionScale = scale },
       },
       typeNow(),

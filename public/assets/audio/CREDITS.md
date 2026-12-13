@@ -118,3 +118,8 @@ top; the recordings' own envelopes are preserved.
 All files are served locally; there are no runtime requests to external audio
 services. Missing files remain silent rather than falling back to another
 recording.
+### Rift field
+
+- `rift-rockfalls.ogg` — USGS Hawaiian Volcano Observatory, [Rockfalls and Sounds](https://www.usgs.gov/media/videos/rockfalls-and-sounds), Kīlauea summit, July 12, 2018 (public domain). Collapse rockfalls used to represent wall failure. Excerpt 7.4–31.4 s.
+- `rift-fountains.ogg` — USGS Volcano Hazards Program, [Spattering at Fissure 17](https://www.usgs.gov/media/videos/kilauea-volcano-spattering-fissure-17), Kīlauea, May 18, 2018 (public domain). Magma and gas jetting, 6.6–30.6 s. Both USGS excerpts high-pass filtered, gain adjusted and encoded to Vorbis.
+- `rift-break.ogg` — [Breaking Rock](https://opengameart.org/content/breaking-rock) by themightyglider, derived from SoundCollectah's Freesound 109360 (CC0). Gain reduced and re-encoded.

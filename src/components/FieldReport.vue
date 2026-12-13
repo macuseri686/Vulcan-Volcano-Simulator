@@ -84,7 +84,8 @@ function again() {
           <div><label>Mass rate</label><b>{{ (d.massRate / 1000).toFixed(1) }}k <i>kg/s</i></b></div>
           <div><label>Volume (DRE)</label><b>{{ d.volumeKm3.toFixed(3) }} <i>km³</i></b></div>
           <div><label>Lava effusion</label><b>{{ d.lavaRate.toFixed(1) }} <i>m³/s</i></b></div>
-          <div><label>Flow runout</label><b>{{ d.flowKm.toFixed(1) }} <i>km</i></b></div>
+          <div><label>{{ r.runoutKm===undefined ? 'Flow runout' : 'Longest channel' }}</label><b>{{ (r.runoutKm??d.flowKm).toFixed(1) }} <i>km</i></b></div>
+          <div v-if="r.runoutKm!==undefined"><label>Est. lava volume</label><b>{{ Math.round(d.lavaRate*r.params.duration*3600).toLocaleString('en-GB') }} <i>m³</i></b></div>
           <div><label>SO₂ burden</label><b>{{ d.so2Kt.toFixed(0) }} <i>kt</i></b></div>
           <div><label>Ash deposit</label><b>{{ d.ashMm.toFixed(1) }} <i>mm</i></b></div>
         </section>

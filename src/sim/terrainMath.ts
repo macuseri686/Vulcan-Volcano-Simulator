@@ -4,10 +4,12 @@
  */
 import { fbm2, ridged2, smoothstep, warpedFbm2, clamp } from '../lib/noise'
 import type { EnvironmentDef, Params, VolcanoType } from './data'
-import { coastalDemHeight, demDetail, demHeightClamped, demSpan, prepareDemDetail } from './dem'
+import { coastalDemHeight, demDetail, demHeightClamped, demSpan, prepareDemDetail, valleyHeight } from './dem'
 import { craterSurveyLoaded, surveyedCraterHeight } from './craterSurvey'
 import { craterRotation } from './craterOrientation'
 import { depositionFraction } from './formation'
+import { calderaRadius, calderaVentDepth } from './calderaSequence'
+import { fissureHeight } from './fissure'
 
 /**
  * The map runs to the horizon and beyond. The outermost rings are dropped
@@ -16,10 +18,7 @@ import { depositionFraction } from './formation'
  */
 export const WORLD_RADIUS = 44000
 
-/** Winding axis of the map-scale fissure swarm, in metres. */
-export function fissureTrace(z: number) {
-  return Math.sin(z * 0.00035) * 430 + Math.sin(z * 0.0011) * 120
-}
+export { fissureTrace } from './fissure'
 
 /* ------------------------------------------------------------------ */
 /* Large-scale site terrain                                            */
@@ -217,7 +216,8 @@ export function baseHeight(env: EnvironmentDef, x: number, z: number, rv: number
   const span = demSpan(env.id)
   if (!span) return proc
   prepareDemDetail(env.id)
-  let dem = env.water ? coastalDemHeight(env.id, x, z, env.seaLevel) : demHeightClamped(env.id, x, z)
+  let dem = env.id==='rift' ? valleyHeight(x,z)
+    : env.water ? coastalDemHeight(env.id, x, z, env.seaLevel) : demHeightClamped(env.id, x, z)
   if (dem === null) return proc
   const outer = span * 0.5
   const r = Math.hypot(x, z)
@@ -230,7 +230,18 @@ export function baseHeight(env: EnvironmentDef, x: number, z: number, rv: number
   // layers after reconstructing its smooth land/sea transition.
   const coastDetail = env.water ? smoothstep(12, 130, Math.abs(dem - env.seaLevel)) : 1
   const sharp = demDetail(env.id, x, z)
-  if (sharp) {
+  if (sharp && env.id==='rift') {
+    // Small transverse gullies dissect the escarpments, fading on terraces.
+    const scarp=smoothstep(4,32,Math.abs(sharp.broad))*(1-smoothstep(4300,9200,r))
+    if (scarp>0) {
+      const fold=fbm2(x*.002,z*.002,3,2,.5,81)
+      const spur=ridged2(x*.0022,z*.006+fold*.87,3,2.1,.49,83)
+      // Differential erosion leaves resistant benches between softer beds.
+      const bed=(dem+fold*13)*Math.PI/16
+      dem+=scarp*((spur-.45)*32+Math.sin(bed)*3.4+Math.sin(bed*2)*.75)
+    }
+    dem+=sharp.broad*.32*(1-smoothstep(15000,33000,r))
+  } else if (sharp) {
     dem += (sharp.fine * 0.35 * (1 - smoothstep(2500, 12000, r)) +
       sharp.broad * 0.50 * (1 - smoothstep(15000, 33000, r))) * coastDetail
   }
@@ -268,8 +279,9 @@ export function formationHeight(
   p: number,
   mouthRotation = 0,
   depositedFinal?: number,
+  site?: string,
 ) {
-  const final = depositedFinal ?? volcanoHeight(type, params, x, z, 1, mouthRotation)
+  const final = depositedFinal ?? volcanoHeight(type, params, x, z, 1, mouthRotation,site)
   if (p <= 0) return 0
   if (p >= 0.999) return final
   const g = clamp(p, 0, 1)
@@ -318,17 +330,21 @@ export function formationHeight(
     case 'caldera': {
       // A broad silicic cone grows, then the roof fails and the whole summit
       // drops into the growing depression.
+      const collapseR=calderaRadius(crater,x,z)
       const rise = smoothstep(.06, .42, g)
       const pre =
         H * 0.85 * Math.pow(Math.max(0, 1 - u), 1.55) * rise +
-        H * 0.26 * Math.exp(-Math.pow((r - crater * 1.2) / (crater * 0.32), 2)) * rise
+        H * 0.26 * Math.exp(-Math.pow((collapseR - crater * 1.2) / (crater * 0.32), 2)) * rise
       const collapse = smoothstep(0.59, 0.86, g)
-      h = pre * (1 - collapse) + final * collapse
+      const resurgence = H*.38*Math.exp(-Math.pow(r/(crater*.34),2))
+      const perforatedRoof = pre - calderaVentDepth(crater,x,z,g)
+      h = perforatedRoof * (1 - collapse) + (final-resurgence) * collapse +
+        resurgence*smoothstep(.90,.99,g)
       // Ring fractures open around the collapsing block before it drops.
       h +=
         H *
         0.09 *
-        Math.exp(-Math.pow((r - crater * 1.45) / (crater * 0.26), 2)) *
+        Math.exp(-Math.pow((collapseR - crater * 1.45) / (crater * 0.26), 2)) *
         smoothstep(0.1, 0.34, g) *
         (1 - collapse)
       break
@@ -347,28 +363,15 @@ export function formationHeight(
       break
     }
     case 'fissure': {
-      // The crust tears first: a narrow trench opens, then spatter builds
-      // low ramparts along it while the graben subsides.
-      const grow = depositionFraction(type.id, g)
-      const openingDelay = Math.min(1, Math.abs(z) / (Rv * 2)) * .16
-      const crack = smoothstep(.04 + openingDelay, .18 + openingDelay, g)
-      const trace = x - fissureTrace(z)
-      const along = smoothstep(WORLD_RADIUS * 0.97, WORLD_RADIUS * 0.8, Math.abs(z))
-      h = final * grow
-      h -= H * 0.55 * Math.exp(-Math.pow(trace / (Rv * 0.035), 2)) * along * crack * (1 - grow * 0.55)
+      h = fissureHeight(x,z,g,site)
       break
     }
     case 'dome': {
       // Viscous lava piles up quickly over the vent, then the spine extrudes
       // and the talus apron grows around it.
-      const grow = depositionFraction(type.id, g, Math.min(u, 1) * .025)
-      h = final * grow
-      h +=
-        H *
-        0.18 *
-        Math.exp(-Math.pow(r / (Rv * 0.22), 2)) *
-        smoothstep(0.02, 0.4, g) *
-        (1 - grow)
+      const grow = depositionFraction(type.id, g, Math.min(u, 1) * .08)
+      const front=.18+.98*Math.sqrt(grow)
+      h = final * grow * (1-smoothstep(front,front+.21,u))
       break
     }
     case 'submarine': {
@@ -407,6 +410,7 @@ export function volcanoHeight(
   z: number,
   detail = 1,
   mouthRotation = 0,
+  site?: string,
 ): number {
   const prof = type.profile
   const H = prof.height
@@ -415,18 +419,7 @@ export function volcanoHeight(
   const r = Math.hypot(x, z)
   const u = r / Rv
 
-  if (type.id === 'fissure') {
-    const trace = x - fissureTrace(z)
-    if (Math.abs(trace) > 6500 || Math.abs(z) > WORLD_RADIUS) return 0
-    const extent = smoothstep(WORLD_RADIUS * 0.97, WORLD_RADIUS * 0.8, Math.abs(z))
-    const width = 110 + Math.abs(z) * 0.005
-    const floor = -H * 0.18 * Math.exp(-Math.pow(trace / 2700, 4))
-    const main = -H * 0.52 * Math.exp(-Math.pow(trace / width, 2))
-    const sideA = -H * 0.22 * Math.exp(-Math.pow((trace - 1650) / (width * 1.5), 2))
-    const sideB = -H * 0.22 * Math.exp(-Math.pow((trace + 2000) / (width * 1.5), 2))
-    const ramparts = H * 0.18 * Math.exp(-Math.pow((Math.abs(trace) - width * 2.0) / (width * 1.4), 2))
-    return (floor + main + sideA + sideB + ramparts) * extent
-  }
+  if (type.id === 'fissure') return fissureHeight(x,z,1,site)
 
   const edge = 1.35
   if (u > edge) return 0
@@ -521,13 +514,19 @@ export function volcanoHeight(
       break
     }
     case 'caldera': {
+      const collapseR=calderaRadius(prof.crater,x,z)
       const rimR = prof.crater * 1.18
-      const floor = -H * 1.12 * smoothstep(prof.crater * 1.6, prof.crater * 0.55, r)
-      const rim = H * 0.46 * Math.exp(-Math.pow((r - rimR) / (prof.crater * 0.2), 2))
+      const floor = -H * 1.12 * smoothstep(prof.crater * 1.6, prof.crater * 0.55, collapseR)
+      const rimHeight=1+.16*Math.sin(th*3+.6)+.10*Math.cos(th*5-1.1)
+      const rim = H * 0.46 * rimHeight *
+        Math.exp(-Math.pow((collapseR - rimR) / (prof.crater * 0.2), 2))
       const resurgent = H * 0.38 * Math.exp(-Math.pow(r / (prof.crater * 0.34), 2))
       const outer = H * 0.22 * Math.pow(Math.max(0, 1 - u), 1.4)
-      h = floor + rim + resurgent + outer
-      h += H * 0.024 * Math.sin(r * 0.0022 + th * 5) * smoothstep(prof.crater * 2, prof.crater * 0.4, r)
+      h = floor + rim + resurgent + outer - calderaVentDepth(prof.crater,x,z)
+      // Broad low relief on the floor, without an angular singularity at the
+      // origin (sin(theta) there used to generate radial terrain splinters).
+      h += H*.018*(fbm2(x*.0012,z*.0012,3,2,.5,137)-.5)*
+        smoothstep(prof.crater*2,prof.crater*.4,collapseR)
       break
     }
     case 'cinder': {
@@ -539,14 +538,22 @@ export function volcanoHeight(
       break
     }
     case 'dome': {
-      const body = H * Math.pow(clamp(1 - u, 0, 1), 0.42) * smoothstep(1.14, 0.96, u)
-      h = body
-      // central spine / plug
-      h += H * 0.3 * Math.exp(-Math.pow(r / (Rv * 0.075), 2)) * smoothstep(1, 0.2, u)
-      // ogive ridges
-      h += H * 0.035 * Math.sin(th * 11) * smoothstep(0.85, 0.25, u)
-      // talus apron
-      h += H * 0.09 * smoothstep(1.3, 0.85, u) * (0.4 + 0.6 * fbm2(x * 0.003, z * 0.003, 3, 2, 0.5, 61))
+      // Overlapping coulees: a blunt fractured crown above steep extrusion
+      // fronts, buried at their feet by fans of loose block talus.
+      const a=(.8*x+.6*z)/Rv + .065*(depthVar-.5)
+      const b=(.8*z-.6*x)/Rv + .062*(angWarp)
+      const blocks=ridged2(a*10,b*13,4,2.14,.56,161)-.5
+      const lobe=(dx:number,dz:number,w:number,l:number,top:number)=>{
+        const d=Math.hypot((a-dx)/w,(b-dz)/l)+blocks*.07
+        return top*(1-.23*Math.min(1,d*d))*(1-smoothstep(.62,1.17,d))
+      }
+      const crown=Math.max(lobe(-.07,.02,.57,.44,.91),lobe(.29,-.16,.45,.31,.71),
+        lobe(.04,.32,.34,.36,.64),lobe(-.42,-.13,.37,.29,.57))
+      const toe=1.13+.12*(depthVar-.5)+.09*Math.sin(3*thw)*smoothstep(.1,.55,u)
+      const apron=Math.max(0,toe-u)*.86*gully
+      const spine=.14*Math.exp(-(((a+.04)/.18)**4+((b-.03)/.068)**2))
+      h=H*(Math.max(crown+spine,Math.min(.76,apron)) +
+        (.11*blocks+.046*Math.sin(40*a+9*b+16*b*b+angWarp*4))*smoothstep(.8,.35,u))
       break
     }
     case 'submarine': {
@@ -590,7 +597,7 @@ export function terrainHeight(
   z: number,
 ) {
   const rv = type.profile.radius
-  return baseHeight(env, x, z, rv) + volcanoHeight(type, params, x, z, 1, craterRotation(env, type)) +
+  return baseHeight(env, x, z, rv) + volcanoHeight(type, params, x, z, 1, craterRotation(env, type),env.id) +
     summitGroundCorrection(env, type, x, z)
 }
 

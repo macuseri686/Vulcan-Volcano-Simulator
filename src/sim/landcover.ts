@@ -1,4 +1,4 @@
-import { DEM_IDS } from './dem'
+import { DEM_IDS, surveyWindow } from './dem'
 
 export interface CoverTile {
   width: number
@@ -74,7 +74,7 @@ export async function loadLandCover() {
       const meta = await metaResponse.json() as Omit<CoverTile, 'data'>
       const data = new Uint8Array(await dataResponse.arrayBuffer())
       if (data.length !== meta.width * meta.height) return
-      registerLandCover(id, { ...meta, data })
+      registerLandCover(id, surveyWindow(id,{ ...meta, data }))
     } catch (error) {
       console.warn(`[landcover] ${id} unavailable; using procedural cover`, error)
     }

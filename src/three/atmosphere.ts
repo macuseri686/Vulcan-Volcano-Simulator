@@ -9,8 +9,6 @@ export class AtmospherePass extends ShaderPass {
         tDiffuse: { value: null }, tDepth: { value: null },
         tSunShadow: { value: null }, uShadowMatrix: { value: new THREE.Matrix4() },
         uShadowReady: { value: 0 },
-        uProjection: { value: new THREE.Matrix4() },
-        uSunView: { value: new THREE.Vector3() },
         uInverseProjection: { value: new THREE.Matrix4() },
         uCameraWorld: { value: new THREE.Matrix4() },
         uCamera: { value: new THREE.Vector3() },
@@ -18,10 +16,11 @@ export class AtmospherePass extends ShaderPass {
         uSunColor: { value: new THREE.Color() },
         uSunDirection: { value: new THREE.Vector3(0, 1, 0) },
         uSunPower: { value: 1 },
+        uDiveDepth: { value: 0 },
         uFogColor: { value: new THREE.Color() },
         uDensity: { value: 0 }, uLayer: { value: 1500 },
         uWeather: { value: 0 }, uCloudBase: { value: 5000 },
-        uTime: { value: 0 }, uDay: { value: 1 },
+        uTime: { value: 0 },
         uSteps: { value: 12 }, uHeatCount: { value: 0 },
         uHeat: { value: Array.from({ length: 12 }, () => new THREE.Vector4()) },
         uHeatDepth: { value: new Float32Array(12) },
@@ -36,14 +35,13 @@ export class AtmospherePass extends ShaderPass {
         varying vec2 vUv;
         uniform sampler2D tDiffuse, tDepth;
         uniform highp sampler2DShadow tSunShadow;
-        uniform mat4 uShadowMatrix, uProjection;
+        uniform mat4 uShadowMatrix;
         uniform float uShadowReady;
-        uniform vec3 uSunView;
         uniform mat4 uInverseProjection, uCameraWorld;
         uniform vec3 uCamera, uSun, uSunColor, uFogColor;
         uniform vec3 uSunDirection;
-        uniform float uSunPower;
-        uniform float uDensity, uLayer, uTime, uDay;
+        uniform float uSunPower, uDiveDepth;
+        uniform float uDensity, uLayer, uTime;
         uniform float uWeather,uCloudBase;
         uniform int uSteps, uHeatCount;
         uniform vec4 uHeat[12];
@@ -59,11 +57,59 @@ export class AtmospherePass extends ShaderPass {
           vec4 p = uInverseProjection * vec4(uv*2.-1., depth*2.-1., 1.);
           return p.xyz / p.w;
         }
+        // Trace to the seabed or the air/water boundary, whichever comes
+        // first. Distances are in metres, with survey-scale visibility.
+        vec3 submerged(vec3 ray, float range) {
+          vec3 color=texture2D(tDiffuse,vUv).rgb;
+          float surface=ray.y>0. ? uDiveDepth/ray.y : 1.e9;
+          float path=min(range,surface);
+          vec3 p=uCamera+ray*path;
+          vec3 sun=-refract(-uSunDirection,vec3(0.,1.,0.),.75);
+          float daylight=uSunPower*exp(-uDiveDepth*.023);
+          float phase=pow(max(dot(ray,sun),0.),12.);
+          vec3 water=vec3(.003,.024,.044)+daylight*vec3(.012,.16,.23)*(.7+ray.y*.35+phase);
+          // Wind-ruffled Snell window and total internal reflection beyond
+          // the critical angle. The sky itself must not leak through at depth.
+          if (surface<range) {
+            vec2 q=p.xz*.23;
+            vec2 waves=vec2(noise(vec3(q,uTime*.41)),noise(vec3(q.yx*1.9,-uTime*.54)))-.5;
+            vec3 n=normalize(vec3(waves.x*.26,1.,waves.y*.26));
+            float window=smoothstep(.655,.68,dot(n,ray));
+            float glint=pow(max(0.,dot(normalize(ray+n*.18),sun)),240.);
+            color=mix(water*1.4,vec3(.32,.72,.87)*(.09+uSunPower*(.6+waves.y*.34+glint*3.)),window);
+          } else {
+            float bottomDepth=max(0.,uDiveDepth-ray.y*range);
+            vec2 q=(p.xz+sun.xz*bottomDepth/sun.y)*.26;
+            float wave=noise(vec3(q,uTime*.32))+noise(vec3(q.yx*1.62,-uTime*.23));
+            float focus=exp(-abs(wave-1.)*16.)*exp(-bottomDepth*.055)*uSunPower;
+            // A broad survey lamp reveals nearby rock below the photic zone.
+            float lamp=exp(-3.*dot(vUv-.5,vUv-.5))/(1.+path*path*.000027);
+            float hot=smoothstep(.32,1.1,color.r-color.b);
+            color*=mix(vec3(.31,.69,.8)*(.35+daylight+focus*2.)+lamp*1.35,vec3(1.),hot);
+          }
+          vec3 transmit=exp(-path*vec3(.013,.0065,.005));
+          vec3 result=mix(water,color,transmit);
+          // Integrate moving shafts along the submerged part of the ray.
+          if (daylight>.01) {
+            float beams=0.;
+            for(int i=0;i<6;i++) {
+              vec3 s=ray*min(110.,path)*(float(i)+.5)/6.;
+              vec2 uv=uCamera.xz+s.xz+sun.xz*(uDiveDepth-s.y)/sun.y;
+              beams+=smoothstep(.42,.82,noise(vec3(uv*.081,uTime*.15)));
+            }
+            result+=vec3(.03,.16,.19)*daylight*beams/6.*(1.-exp(-path*.025))*(.28+phase);
+          }
+          return result;
+        }
         void main() {
           float depth = texture2D(tDepth, vUv).r;
           vec3 view = viewAt(vUv, depth);
           float distanceToSurface = length(view);
           vec3 direction = normalize((uCameraWorld * vec4(view, 0.)).xyz);
+          if (uDiveDepth>0.) {
+            gl_FragColor=vec4(submerged(direction,distanceToSurface),1.);
+            return;
+          }
           float lengthOfRay = min(distanceToSurface, 30000.);
           float stepSize = lengthOfRay / float(uSteps);
           float transmittance = 1.;
@@ -118,21 +164,6 @@ export class AtmospherePass extends ShaderPass {
           float shimmer = noise(vec3(uv*vec2(140.,55.),uTime*2.))-.5;
           uv += vec2(shimmer*.0007, sin(uv.x*170.+uTime*8.)*.0012)*heatMask;
           vec3 col = texture2D(tDiffuse,clamp(uv,.001,.999)).rgb;
-          // Short screen-space shadow rays sharpen block contacts. Offscreen
-          // occluders still use the sun shadow map; this is not hardware RT.
-          float contact = 1.;
-          if (depth < .99999 && -view.z < 3000. && uDay > .05) {
-            for (int i = 1; i <= 6; i++) {
-              vec3 q = view + uSunView * (float(i*i)*.7) + vec3(0.,.3,0.);
-              vec4 clip = uProjection * vec4(q,1.);
-              vec2 tap = clip.xy / clip.w * .5 + .5;
-              if (tap.x < 0. || tap.x > 1. || tap.y < 0. || tap.y > 1.) break;
-              float surface = viewAt(tap,texture2D(tDepth,tap).r).z;
-              float deltaZ = surface-q.z;
-              if (deltaZ > .65 && deltaZ < 15.) contact = .72;
-            }
-          }
-          col *= mix(1.,contact,uDay);
           // Screen-space occlusion towards the solar disc: mountains/clouds
           // interrupt the shafts rather than drawing an unoccluded halo.
           vec2 delta = uSun.xy-vUv;

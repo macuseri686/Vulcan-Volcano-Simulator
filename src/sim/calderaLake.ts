@@ -1,3 +1,5 @@
+import { calderaVentDepth } from './calderaSequence'
+
 export interface CalderaPond {
   x: number
   z: number
@@ -42,6 +44,8 @@ export function* planCalderaLakeSteps(
         const angle = sector * Math.PI / 12
         const x = (region?.x ?? 0) + Math.cos(angle) * r
         const z = (region?.z ?? 0) + Math.sin(angle) * r
+        // An open conduit is not a retaining depression on the floor.
+        if (calderaVentDepth(craterRadius,x,z)>0) continue
         const floor = height(x, z)
         let edge = Infinity
         // Match the rendered lake's 192 shoreline vertices so a narrow DEM

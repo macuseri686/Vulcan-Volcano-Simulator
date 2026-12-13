@@ -1,7 +1,7 @@
 import * as THREE from 'three'
 import type { EnvironmentDef, VolcanoType } from '../sim/data'
 import { FORMATION_EVENTS, eventProgress, type FormationEvent, type FormationProcess } from '../sim/formation'
-import { fissureTrace } from '../sim/terrainMath'
+import { fissureTrace, fieldAt, fissureRunout } from '../sim/fissure'
 import { displayedFlowLifecycle, formationLayerOrder, spillRoute, lavaEpisodes, poolFootprint, poolSurfaceState, poolFeeder, formationSheetSize, sheetFootprint, sampleFootprint, lavaFumeRate, type LavaEpisode, type LayerClock } from './formationFlow'
 import { drapeGeometrySteps } from './drape'
 import { clamp, mulberry32, smoothstep, GLSL_NOISE } from '../lib/noise'
@@ -12,14 +12,14 @@ import { lavaRadiance } from '../sim/lighting'
 import { linkDaylight } from './daylight'
 import { rockGeometry } from './rockGeometry'
 import { formationJetShape, formationClastRate, formationClastHeat } from './formationJet'
+import { calderaVentSites, calderaBoundaryPoint } from '../sim/calderaSequence'
 
 type Flow = { mesh: THREE.Mesh; event: FormationEvent; u: Record<string, THREE.IUniform>; frozen: boolean; center: { x: number; z: number }[]; preparation?: Generator<void, THREE.BufferGeometry>; poolDepth?: number; poolOutlet?: { x: number; z: number }[]; deposited?: number; poolOrigin?: { x: number; z: number }; feeder?: Flow; feedOnly?: boolean; clock?: LayerClock; rockSamples?: { id: number; arrival: number }[]; rockCursor?: number; rockTriangles?: { index: number; arrival: number }[]; triangleCursor?: number; fumeBudget?: number }
 type Clast = {
   kind: FormationProcess; x0: number; z0: number; y0: number; x1: number; z1: number
   age: number; flight: number; peak: number; size: number; spin: number
 }
-type Puff = { x: number; z: number; y: number; vx: number; vz: number; age: number; life: number; size: number; bubble: boolean; fume?: boolean }
-type Roof = { mesh: THREE.Mesh; x: number; z: number; height: number; angle: number }
+type Puff = { x: number; z: number; y: number; vx: number; vz: number; age: number; life: number; size: number; bubble: boolean; fume?: boolean; groundHugging?: boolean }
 type Extrusion = { mesh: THREE.Mesh<THREE.SphereGeometry, THREE.MeshStandardMaterial>; event: FormationEvent; x: number; z: number; size: number }
 
 /** Visible transport and emplacement during a compressed geological history.
@@ -30,7 +30,7 @@ export class FormationSystem {
   private type!: VolcanoType
   private env!: EnvironmentDef
   private flows: Flow[] = []
-  private roof: Roof[] = []
+  private collapseDustBudget = 0
   private extrusions: Extrusion[] = []
   private groundwater: THREE.Mesh | null = null
   private particles: Clast[] = []
@@ -136,7 +136,8 @@ export class FormationSystem {
     this.terrain.resetDeposits()
     this.random = mulberry32(4817)
     this.budgets = FORMATION_EVENTS[type.id].map(() => 0)
-    this.lavaEvents = lavaEpisodes(type.id)
+    this.lavaEvents = type.id === 'caldera' ? [] : lavaEpisodes(type.id)
+    this.collapseDustBudget = 0
     this.lavaBuilt = this.lavaEvents.map(() => false)
     for (const e of FORMATION_EVENTS[type.id]) {
       if (e.process === 'extrusion') {
@@ -165,13 +166,22 @@ export class FormationSystem {
   }
 
   private vent(event: FormationEvent) {
-    const z = event.vent * this.type.profile.radius
-    const x = this.type.id === 'fissure' ? fissureTrace(z) : 0
+    if (this.type.id === 'caldera') {
+      const sites=calderaVentSites(this.type.profile.crater,this.terrain.progressValue>=.59)
+      const site=sites[Math.floor(this.random()*sites.length)]
+      return {...site,y:this.terrain.renderedHeight(site.x,site.z)}
+    }
+    const z = event.vent
+    const x = this.type.id === 'fissure' ? fissureTrace(z,this.env.id) : 0
     return { x, z, y: this.terrain.renderedHeight(x, z) }
   }
 
   /** Route through the lowest connected spill on the visible current surface. */
   private routeFlow(event: FormationEvent): { x: number; z: number }[] {
+    if (this.type.id==='fissure') {
+      const vent=this.vent(event)
+      return fissureRunout((x,z)=>this.terrain.renderedHeight(x,z),vent.x,vent.z,this.type.profile.radius*.64)
+    }
     return spillRoute((x, z) => this.terrain.renderedHeight(x, z),
       this.vent(event), this.type.profile.radius * .64)
   }
@@ -182,11 +192,13 @@ export class FormationSystem {
     const broad = event.start >= .12
     const size = formationSheetSize(event.start, this.type.profile.radius)
     const reach = broad ? size.reach : this.type.profile.radius * (.10 + event.start * .13)
-    const trunk = broad ? spillRoute(height, source, reach) : undefined
+    const rift=this.type.id==='fissure'
+    const trunk = !broad ? undefined : rift ? fissureRunout(height,source.x,source.z,reach)
+      : spillRoute(height, source, reach)
     const channel = trunk ? trunk.slice(0, Math.max(2, Math.ceil(trunk.length * .25)))
       : poolFeeder(height, source, reach)
     const seed = channel[channel.length - 1]
-    const sheet = trunk ? sheetFootprint(height, trunk, size.width) : undefined
+    const sheet = trunk ? sheetFootprint(height, trunk, size.width*(rift ? .39 : 1)) : undefined
     const planOrigin = sheet?.origin ?? seed
     const origin = { ...planOrigin, y: height(planOrigin.x, planOrigin.z) }
     const radius = sheet?.radius ?? reach * .72
@@ -224,6 +236,7 @@ export class FormationSystem {
       uFade: { value: 1 }, uLevel: { value: origin.y }, uPonded: { value: 0 },
       uMaxDepth: { value: Math.min(6, depth * .25) },
       uSheet: { value: broad ? 1 : 0 },
+      uBasaltField: { value: rift ? 1 : 0 },
       tForestGround: { value: this.terrain.forestSurfaceTexture },
     }
     const material = new THREE.ShaderMaterial({
@@ -382,6 +395,7 @@ export class FormationSystem {
       uTime: { value: 0 }, uHeat: { value: 1 }, uReveal: { value: 0 },
       uRadiance: { value: 1 }, uTemperature: { value: 1140 }, uDaylight: { value: 1 },
       uLake: { value: 0 }, uSeed: { value: event.angle },
+      uBasaltField: { value: this.type.id==='fissure' ? 1 : 0 },
       tForestGround: { value: this.terrain.forestSurfaceTexture },
       uLift: { value: feedOnly ? 1.5 : Math.max(3, this.type.profile.height * .004) },
       uFrozen: { value: 0 }, uFade: { value: 1 },
@@ -452,6 +466,15 @@ export class FormationSystem {
   private spawn(event: FormationEvent) {
     const random = this.random
     const vent = this.vent(event)
+    if (this.type.id==='fissure') {
+      const p=this.terrain.progressValue
+      const sources=fieldAt(this.env.id).sources.filter(v=>v.focus===event.vent && v.start<=p && p<v.end)
+      const source=sources[Math.floor(random()*sources.length)]
+      if (!source) return
+      // Sample along the open slot so the curtain has no picket-fence gaps.
+      vent.z=source.z+(random()-.5)*(source.principal && p>.5 ? 24 : 68)
+      vent.x=fissureTrace(vent.z,this.env.id)
+    }
     const angle = random() * Math.PI * 2
     const kind = event.process
     const radius = this.type.profile.radius
@@ -486,6 +509,8 @@ export class FormationSystem {
     if (kind === 'steam-blast' || (kind === 'tephra' && this.type.id === 'caldera')) {
       const speed = kind === 'steam-blast' ? 240 + random() * 250 : 450 + random() * 350
       this.addPuff(vent.x, vent.z, vent.y, Math.cos(angle) * speed, Math.sin(angle) * speed, false)
+      if (this.type.id==='caldera' && this.puffs.length)
+        this.puffs[this.puffs.length-1].groundHugging=true
     }
   }
 
@@ -495,38 +520,11 @@ export class FormationSystem {
       size: bubble ? 9 : 80 + this.random() * 90 })
   }
 
-  private makeRoof() {
-    // Separate pieces of the actual pre-collapse roof, with side faces. These
-    // drop as rigid blocks along a ring fault, rather than inflating a bowl.
-    const radius = this.type.profile.crater
-    for (let sector = 0; sector < 12; sector++) {
-      const angle = sector / 12 * Math.PI * 2
-      const x = Math.cos(angle + Math.PI / 12) * radius * .55
-      const z = Math.sin(angle + Math.PI / 12) * radius * .55
-      const height = this.terrain.renderedHeight(x, z)
-      const points: THREE.Vector3[] = []
-      points.push(new THREE.Vector3(-x, this.terrain.renderedHeight(0, 0) - height + 5, -z))
-      for (let j = 0; j <= 8; j++) {
-        const a = angle + (j / 8 * .96 + .02) / 12 * Math.PI * 2
-        const px = Math.cos(a) * radius * .96, pz = Math.sin(a) * radius * .96
-        points.push(new THREE.Vector3(px - x, this.terrain.renderedHeight(px, pz) - height + 5, pz - z))
-      }
-      const verts: number[] = []
-      const push = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3) => verts.push(...a.toArray(), ...b.toArray(), ...c.toArray())
-      for (let j = 1; j < points.length - 1; j++) push(points[0], points[j + 1], points[j])
-      for (let j = 0; j < points.length; j++) {
-        const a = points[j], b = points[(j + 1) % points.length]
-        const c = b.clone().add(new THREE.Vector3(0, -120, 0)), d = a.clone().add(new THREE.Vector3(0, -120, 0))
-        push(a, b, c); push(a, c, d)
-      }
-      const geometry = new THREE.BufferGeometry()
-      geometry.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3))
-      geometry.computeVertexNormals()
-      const material = new THREE.MeshStandardMaterial({ color: 0x615749, roughness: 1, flatShading: true, side: THREE.DoubleSide })
-      const mesh = new THREE.Mesh(geometry, material)
-      mesh.position.set(x, height, z)
-      this.group.add(mesh)
-      this.roof.push({ mesh, x, z, height, angle })
+  fractureDust(x:number,z:number) {
+    for (let i=0;i<4 && this.puffs.length<512;i++) {
+      this.puffs.push({x,z,y:this.terrain.renderedHeight(x,z),vx:(this.random()-.5)*33,
+        vz:(this.random()-.5)*24,age:0,life:1.2+this.random()*1.6,
+        size:26+this.random()*37,bubble:false,groundHugging:true})
     }
   }
 
@@ -668,11 +666,14 @@ export class FormationSystem {
       }
     }
     if (this.groundwater) this.groundwater.visible = progress > .03 && progress < .78
-    if (this.type.id === 'caldera' && progress >= .58 && !this.roof.length) this.makeRoof()
-    for (const block of this.roof) {
-      block.mesh.position.y = this.terrain.renderedHeight(block.x, block.z) + 5
-      block.mesh.rotation.z = Math.sin(block.angle) * smoothstep(.59, .82, progress) * .055
-      block.mesh.visible = progress < .88
+    if (this.type.id === 'caldera' && progress >= .59 && progress < .86) {
+      this.collapseDustBudget += dt*24*Math.sin((progress-.59)/.27*Math.PI)
+      for (let i=0;i<8 && this.collapseDustBudget>=1;i++,this.collapseDustBudget--) {
+        const a=this.random()*Math.PI*2
+        const {x,z}=calderaBoundaryPoint(this.type.profile.crater,a,.88+this.random()*.13)
+        this.addPuff(x,z,this.terrain.renderedHeight(x,z),Math.cos(a)*90,Math.sin(a)*90,false)
+        if (this.puffs.length) this.puffs[this.puffs.length-1].groundHugging=true
+      }
     }
     this.updateClasts(dt)
     this.updatePuffs(dt, pointScale)
@@ -700,7 +701,7 @@ export class FormationSystem {
         : c.kind === 'extrusion' ? ground + c.size * .6
           : Math.max(ground + c.size * .4, c.y0 * (1 - t) + target * t + 4 * c.peak * t * (1 - t))
       const size = c.size * (pillow ? smoothstep(0, .55, c.age) : 1 - smoothstep(c.flight + .5, c.flight + 1.4, c.age))
-      const heat = formationClastHeat(c.kind, c.age, c.flight)
+      const heat = this.type.id === 'caldera' ? 0 : formationClastHeat(c.kind, c.age, c.flight)
       this.dummy.position.set(x, y, z)
       this.dummy.rotation.set(c.spin + t * 4, c.spin * .8, t * 5)
       this.dummy.scale.set(size * (pillow ? 1.35 : 1), size * (pillow ? .6 : .8), size)
@@ -737,7 +738,8 @@ export class FormationSystem {
       if (p.age > p.life) { this.puffs.splice(i, 1); continue }
       p.x += p.vx * dt; p.z += p.vz * dt
       if (p.fume) p.y = Math.max(p.y + dt * 28, this.terrain.renderedHeight(p.x, p.z) + 12)
-      const y = p.fume ? p.y : p.bubble ? Math.min(this.env.seaLevel, p.y + p.age * 180)
+      const y = p.groundHugging ? this.terrain.renderedHeight(p.x,p.z)+p.size*.25
+        : p.fume ? p.y : p.bubble ? Math.min(this.env.seaLevel, p.y + p.age * 180)
         : Math.max(p.y, this.terrain.renderedHeight(p.x, p.z)) + p.size * .22 + p.age * 24
       this.puffPositions.set([p.x, y, p.z], count * 3)
       this.puffSizes[count] = p.size * (1 + p.age * (p.bubble ? .1 : .7))
@@ -758,7 +760,6 @@ export class FormationSystem {
     for (const c of this.particles) c.age = 2
     this.updateClasts(0)
     this.puffs = this.puffs.filter(p => p.fume)
-    for (const block of this.roof) block.mesh.visible = false
     for (const lobe of this.extrusions) lobe.mesh.visible = false
     if (this.groundwater) this.groundwater.visible = false
   }
@@ -801,12 +802,12 @@ export class FormationSystem {
     for (const source of this.heatSources) source.power = 0
     this.clastLightPower = 0
     this.group.visible = false
-    for (const mesh of [...this.flows.map(f => f.mesh), ...this.roof.map(b => b.mesh), ...this.extrusions.map(l => l.mesh), ...(this.groundwater ? [this.groundwater] : [])]) {
+    for (const mesh of [...this.flows.map(f => f.mesh), ...this.extrusions.map(l => l.mesh), ...(this.groundwater ? [this.groundwater] : [])]) {
       this.group.remove(mesh)
       mesh.geometry.dispose()
       ;(mesh.material as THREE.Material).dispose()
     }
-    this.flows = []; this.roof = []; this.extrusions = []; this.groundwater = null; this.particles = []; this.puffs = []
+    this.flows = []; this.extrusions = []; this.groundwater = null; this.particles = []; this.puffs = []
     this.smokeActivity = 0
     this.clasts.count = 0
     this.smoke.geometry.setDrawRange(0, 0)

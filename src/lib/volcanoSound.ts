@@ -113,6 +113,11 @@ export function volcanoMix(state: VolcanoSoundState) {
     levels.steam = (0.55 + growth * 0.35) * fade * clamp(state.steam * 2, 0, 1)
     // Magma in the growing chamber bubbles before any surface stream exists.
     levels.lava = (0.12 + growth * 0.22) * fade
+    if (state.kind==='fissure') {
+      levels.jet=state.lava*discharge*pulse*.95
+      levels.lava=state.lava*discharge*(.5+surge*.25)
+      levels.grit+=smoothstep(.012,.055,state.progress)*(1-smoothstep(.32,.56,state.progress))*.72
+    }
   } else {
     levels.rumble = strength * (state.kind === 'shield' ? 0.85 : 0.5 + state.ash * 0.5) * pulse
     levels.jet = strength * pulse * (0.55 + clamp(state.pressure / 250, 0, 1) * 0.45)

@@ -141,7 +141,16 @@ The camera-local forest uses CC0 [Tevy](https://tevy.dev/models) Norway spruce, 
 
 Audio: existing field recordings — heavy rain and gusting blizzard wind by TRP (CC0), thunder by SholeColtis and Emulius (CC0), cold wind by craigsmith, sustained Mount Yasur tremor by felix.blume, pyroclastic-flow roar by newlocknew and volcano ambience by morganpurkis (CC0 / CC BY 3.0) — plus the Mount St. Helens blast by Digifish / DaveInCamas (CC BY 3.0, modified) and Joth's explosion (CC0). Full sources, changes and licenses are listed in `public/assets/audio/CREDITS.md`.
 
-Formation is informed by USGS descriptions of [composite volcanoes and calderas](https://pubs.usgs.gov/gip/volc/types.html) and the [East African Rift](https://www.usgs.gov/publications/seismicity-earth-1900-2013-east-african-rift). Terrain fragments, fluid effects and vegetation are visual approximations, not a predictive model.
+Formation is informed by USGS descriptions of [composite volcanoes and calderas](https://pubs.usgs.gov/gip/volc/types.html) and the [East African Rift](https://www.usgs.gov/publications/seismicity-earth-1900-2013-east-african-rift). The fissure field follows the [USGS rift eruption sequence](https://www.usgs.gov/news/volcano-watch-getting-rift-zone-why-and-how-they-erupt): shallow subsidence, staggered curtains of fire, then sustained fountains at a few vents. The rupture layout is illustrative, with widened openings for visibility at survey distance. Terrain fragments, fluid effects and vegetation are visual approximations, not a predictive model.
+
+Fissure discharge is a field-wide mean. At the default 87 m³/s for 12 hours the budget is 3.76 million m³. Longer-lived outlets receive a larger share. The outlook divides the dominant share by an assumed channel width and 3.5 m average deposit thickness, subject to a rate limit. The field report measures the longest rendered channel along its bends. Shallow depressions may overflow; deeper basins and water contact can shorten a route. The visible lava is not a volume-conserving fluid simulation.
+
+The silicic caldera uses staged ash vents, continuous ring-fault subsidence
+and sustained ground-hugging currents, without floating roof wedges, rim
+lava fountains or an automatic lava lake. Its offset, elongated, lobate rim
+shares a footprint with vents and vegetation clearing: the freshly collapsed
+interior stays bare while surviving forest remains outside. See [caldera sequence and USGS
+sources](docs/caldera-sequence.md) for its geological basis and limitations.
 
 ## Development aids
 

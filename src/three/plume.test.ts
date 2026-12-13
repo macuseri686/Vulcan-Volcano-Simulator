@@ -6,6 +6,21 @@ import type { AssetLibrary } from './textures'
 import { LavaJet } from './effects'
 
 describe('volumetric eruption billows', () => {
+  it('merges caldera ring-vent ash into one upper column, not separate smokestacks', () => {
+    const plume=new Plume({} as AssetLibrary,100)
+    plume.setIntensity(1)
+    const update=()=>plume.update(10,8000,1000,.1,.7,0,new THREE.Vector2(1,0),
+      new THREE.Color('white'),1200,new THREE.Vector3(0,1,0))
+    update()
+    const p=plume.points.geometry.getAttribute('aCenter')
+    const age=plume.points.geometry.getAttribute('aAge')
+    const upper=new Map(Array.from({length:100},(_,i)=>[age.getX(i),[p.getX(i),p.getY(i),p.getZ(i)]] as const))
+    plume.setVents([new THREE.Vector3(1800,1000,0)],1000,1500)
+    update()
+    for(let i=0;i<100;i++) if(age.getX(i)>.6)
+      expect([p.getX(i),p.getY(i),p.getZ(i)]).toEqual(upper.get(age.getX(i)))
+    plume.dispose()
+  })
   it('widens basal ash to the mouth while preserving the upper column', () => {
     const plume = new Plume({} as AssetLibrary, 768)
     plume.setIntensity(1)

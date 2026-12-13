@@ -128,6 +128,10 @@ export function openingBlast(state: VolcanoSoundState, weight = 1) {
   if (audioReady()) engine?.blast(state, weight)
 }
 
+export function fractureSound(distance:number,pan:number,strength:number) {
+  if (audioReady()) engine?.fracture(distance,pan,strength)
+}
+
 export function updateWeatherAudio(state: WeatherSoundState) {
   latestWeather = state
   if (audioReady()) weatherEngine?.update(state)

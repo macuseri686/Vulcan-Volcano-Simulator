@@ -45,9 +45,13 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside))
         <div class="view-popover">
           <h2>View settings</h2>
           <fieldset>
-            <legend>Camera</legend>
+            <legend>Camera &amp; overlays</legend>
             <label class="check-control"><input type="checkbox" :checked="state.autoOrbit && !state.roam" @change="actions.setAutoOrbit(($event.target as HTMLInputElement).checked)" />Auto-orbit</label>
             <label class="check-control"><input type="checkbox" :checked="state.roam" @change="actions.setRoam(($event.target as HTMLInputElement).checked)" />Free camera <kbd>C</kbd></label>
+            <label class="check-control"><input type="checkbox" :checked="state.showChamber" @change="actions.setShowChamber(($event.target as HTMLInputElement).checked)" />Show magma chamber</label>
+            <label v-if="state.envId==='ocean' && ['submarine','fissure'].includes(state.typeId)" class="check-control">
+              <input type="checkbox" :checked="state.dive" :disabled="state.roam" @change="actions.setDive(($event.target as HTMLInputElement).checked)" />Follow submerged vent
+            </label>
           </fieldset>
           <label class="setting-label" for="solar-time">Time of day <span>{{ timeLabel }}</span></label>
           <input id="solar-time" class="native-range" type="range" min="0" max="23.9" step="0.1" :value="state.hour" @input="actions.setHour(Number(($event.target as HTMLInputElement).value))" />

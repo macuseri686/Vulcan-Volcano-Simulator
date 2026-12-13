@@ -5,11 +5,11 @@ import { clamp, fbm2, GLSL_NOISE, mulberry32, smoothstep } from '../lib/noise'
 import type { AssetLibrary } from './textures'
 import type { Terrain } from './terrain'
 import { laharDimensions, laharRouteSteps } from '../sim/lahar'
-import { fissureTrace, hasSummitSnow, WORLD_RADIUS } from '../sim/terrainMath'
+import { hasSummitSnow } from '../sim/terrainMath'
+import { fieldAt, fissureRunout, fissureBudget, riftFlowPhase } from '../sim/fissure'
 import { findRimOutlets } from '../sim/outlets'
 import { planCalderaLakeSteps } from '../sim/calderaLake'
 import { calderaPit } from '../sim/calderaPit'
-import { landCoverAt } from '../sim/landcover'
 import { ContactSteam, type SteamContact } from './contactSteam'
 import { isWaterContact } from '../sim/waterContact'
 import { drapeGeometrySteps } from './drape'
@@ -24,6 +24,7 @@ function lavaMaterial(assets: AssetLibrary, ownReveal = false, lake = false) {
     uTime: { value: 0 },
     uHeat: { value: 0 },
     uRadiance: { value: 0 },
+    uBasaltField: { value: 0 },
     uTemperature: { value: 1140 },
     uDaylight: { value: 1 },
     uReveal: { value: ownReveal ? 1 : 0 },
@@ -138,10 +139,21 @@ export class LavaSystem {
   private craterRadius = 0
   private built = false
   private readonly contactSteam: ContactSteam
-  private thermalRoutes: { points: THREE.Vector3[]; width: number; phase: number; cursor: number }[] = []
+  private thermalRoutes: { points: THREE.Vector3[]; width: number; phase: number; finish:number; cursor: number }[] = []
   private thermalLake: { x: number; z: number; radius: number; painted: boolean } | null = null
   buildSeed = 1
   get surfaceHeight() { return this.built ? this.ventY : -Infinity }
+  get preparing() { return this.preparation!==null }
+  get longestFlowKm() {
+    let longest=0
+    for (const {points} of this.thermalRoutes) {
+      let length=0
+      for (let i=1;i<points.length;i++)
+        length+=Math.hypot(points[i].x-points[i-1].x,points[i].z-points[i-1].z)
+      longest=Math.max(length,longest)
+    }
+    return longest/1000
+  }
   get audioActivity() {
     const heat = clamp(this.heat, 0, 1)
     return {
@@ -267,6 +279,7 @@ export class LavaSystem {
     this.buildSeed = Math.floor(Math.random() * 99999)
 
     const main = lavaMaterial(this.assets, false)
+    main.uniforms.uBasaltField.value=type.id==='fissure' ? 1 : 0
     const lake = lavaMaterial(this.assets, true, true)
     this.disposeMaterials()
     this.main = main
@@ -285,7 +298,8 @@ export class LavaSystem {
     else if (style === 'Peléan') count = 3
     else if (style === 'Surtseyan' || style === 'Phreatic') count = 2
     if (type.id === 'cinder') count = Math.min(count, 6)
-    if (type.id === 'fissure') count = Math.max(count, 18)
+    const fissureFeeds=fieldAt(env.id).feeds
+    if (type.id === 'fissure') count = fissureFeeds.length
     if (type.id === 'caldera') count = Math.max(count, 7)
 
     const rnd = mulberry32(1234 + this.buildSeed)
@@ -338,16 +352,6 @@ export class LavaSystem {
     // inside that range so they never read as a row of identical stripes.
     const widthBase = clamp(64 + Math.sqrt(derived.lavaRate) * 22, 64, type.id === 'strato' ? 72 : 300)
     const contacts: SteamContact[] = []
-    if (type.id === 'fissure') {
-      // Submerged segments emit steam rather than drawing a dry lava ribbon
-      // across the lake. These positions are inferred from mapped water cover.
-      for (let z = -WORLD_RADIUS * 0.9; z <= WORLD_RADIUS * 0.9 && contacts.length < 12; z += 900) {
-        const x = fissureTrace(z)
-        if (landCoverAt(env.id, x, z) !== 80) continue
-        const ground = terrain.renderedHeight(x, z)
-        contacts.push({ x, y: env.water && ground <= env.seaLevel + 10 ? env.seaLevel + 4 : ground + 6, z, trigger: 0.06 })
-      }
-    }
 
     const owner = this
     const addFlow = function* (
@@ -357,6 +361,7 @@ export class LavaSystem {
       length: number,
       width: number,
       phase: number,
+      supplyEnd=0,
     ) {
       const start = new THREE.Vector3(sx, terrain.renderedHeight(sx, sz), sz)
       const pts = owner.route(start, length, angle, rnd, env, type.id, (point, atStart) => {
@@ -374,9 +379,11 @@ export class LavaSystem {
       // made bright crossing ribbons above the lake.
       const mesh = yield* owner.ribbonSteps(pts, width, rnd, owner.main.material, phase, rimFedLake)
       if (mesh) {
+        if (supplyEnd>0) mesh.geometry.setAttribute('aSupplyEnd',new THREE.BufferAttribute(
+          new Float32Array(mesh.geometry.attributes.position.count).fill(supplyEnd),1))
         owner.ribbons.push(mesh)
         owner.group.add(mesh)
-        owner.thermalRoutes.push({ points: pts, width, phase, cursor: 0 })
+        owner.thermalRoutes.push({ points: pts, width, phase, finish:supplyEnd || 1, cursor: 0 })
       }
     }
 
@@ -394,8 +401,12 @@ export class LavaSystem {
       let sx = 0
       let sz = 0
       if (type.id === 'fissure') {
-        sz = i < 4 ? (rnd() * 2 - 1) * 1800 : (rnd() * 2 - 1) * WORLD_RADIUS * 0.72
-        sx = fissureTrace(sz) + (rnd() * 2 - 1) * 70
+        const feed=fissureFeeds[i]
+        const {width,length}=fissureBudget(derived.lavaRate,params.duration,feed)
+        const phase=Math.max(0,riftFlowPhase(feed.start))
+        const finish=Math.min(1,riftFlowPhase(feed.end)+.06)
+        yield* addFlow(feed.x,feed.z,0,Math.min(length,maxLen),width,phase,finish)
+        continue
       } else {
         const outlet = overflowing.length
           ? overflowing[i % overflowing.length]
@@ -410,7 +421,7 @@ export class LavaSystem {
       const phase = stratoStream ? i * 0.025 : i === 0 ? 0 : rnd() * 0.2
       yield* addFlow(sx, sz, angle, length, width, phase)
       // A main flow often splits into a narrower distributary.
-      if (!hasLake && rnd() < 0.55 && type.id !== 'fissure') {
+      if (!hasLake && rnd() < 0.55) {
         yield* addFlow(
           sx,
           sz,
@@ -587,7 +598,18 @@ export class LavaSystem {
       onWater?.(new THREE.Vector3(p.x, env.water && ground <= env.seaLevel + 10 ? env.seaLevel + 4 : ground + 5, p.z), true)
       return pts
     }
-    const maxSteps = Math.min(880, Math.ceil(maxLen / step))
+    if (kind==='fissure') {
+      const run=fissureRunout((x,z)=>terrain.renderedHeight(x,z),start.x,start.z,maxLen)
+      for (const {x,z} of run.slice(1)) {
+        const y=terrain.renderedHeight(x,z)
+        if (isWaterContact(env,x,z,y)) {
+          onWater?.(new THREE.Vector3(x,env.water && y<=env.seaLevel+1.5 ? env.seaLevel+4 : y+5,z),false)
+          break
+        }
+        pts.push(new THREE.Vector3(x,y,z))
+      }
+    }
+    const maxSteps = kind==='fissure' ? 0 : Math.min(880, Math.ceil(maxLen / step))
 
     for (let s = 0; s < maxSteps; s++) {
       const e = 32
@@ -601,8 +623,7 @@ export class LavaSystem {
       const rlen = Math.hypot(p.x, p.z) || 1
       // A new vent is a local minimum: an unconstrained gradient turns a
       // spill back into the pool and folds the ribbon into bright loops.
-      const outward = kind === 'fissure' ? 0.25
-        : kind === 'strato' && rlen < this.craterRadius * 2 ? 1.3 : 0.6
+      const outward = kind === 'strato' && rlen < this.craterRadius * 2 ? 1.3 : 0.6
       dx = dx * 0.8 + (p.x / rlen) * outward + (rnd() - 0.5) * 0.32
       dz = dz * 0.8 + (p.z / rlen) * outward + (rnd() - 0.5) * 0.32
 
@@ -755,7 +776,7 @@ export class LavaSystem {
     this.lahar.uniforms.uReveal.value = clamp((this.reveal - 0.05) / 0.55, 0, 1)
     this.sprayUniforms.uReveal.value = this.lahar.uniforms.uReveal.value
     for (const flow of this.thermalRoutes) {
-      const local = clamp((this.reveal - flow.phase) / Math.max(.001, 1 - flow.phase), 0, 1)
+      const local = clamp((this.reveal - flow.phase) / Math.max(.001, flow.finish - flow.phase), 0, 1)
       if (local <= 0) continue
       const last = Math.floor(local * (flow.points.length - 1))
       while (flow.cursor <= last) {
@@ -812,7 +833,7 @@ export class LavaSystem {
       source.power = 0
       const flow = this.thermalRoutes[Math.floor(i / 3) % Math.max(1, this.thermalRoutes.length)]
       if (flow?.points.length) {
-        const local = clamp((this.reveal - flow.phase) / Math.max(.001, 1 - flow.phase), 0, 1)
+        const local = clamp((this.reveal - flow.phase) / Math.max(.001, flow.finish - flow.phase), 0, 1)
         const index = Math.floor(local * (.2 + (i % 3) * .36) * (flow.points.length - 1))
         source.position.copy(flow.points[index])
         source.position.y += 20

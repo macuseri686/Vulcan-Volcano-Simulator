@@ -1,4 +1,7 @@
 export interface VolcanoRecordings {
+  rockfalls?: AudioBuffer
+  fountains?: AudioBuffer
+  fracture?: AudioBuffer
   impact?: AudioBuffer
   blast?: AudioBuffer
   ambience?: AudioBuffer
@@ -18,11 +21,15 @@ export async function loadVolcanoRecordings(context: BaseAudioContext): Promise<
     if (!response.ok) throw new Error(`Audio asset: ${response.status}`)
     return context.decodeAudioData(await response.arrayBuffer())
   }
-  const [blast, ambience, impact, rumble, roar] = await Promise.allSettled([
+  const [blast, ambience, impact, rumble, roar, rockfalls, fountains, fracture] = await Promise.allSettled([
     load('st-helens-blast'), load('volcano-ambience'), load('chunky-explosion'),
     load('volcano-rumble'), load('volcano-roar'),
+    load('rift-rockfalls'), load('rift-fountains'), load('rift-break'),
   ])
   return {
+    rockfalls: rockfalls.status==='fulfilled' ? seamlessRecording(context,rockfalls.value,2) : undefined,
+    fountains: fountains.status==='fulfilled' ? seamlessRecording(context,fountains.value,3) : undefined,
+    fracture: fracture.status==='fulfilled' ? fracture.value : undefined,
     impact: impact.status === 'fulfilled' ? impact.value : undefined,
     blast: blast.status === 'fulfilled' ? blast.value : undefined,
     ambience: ambience.status === 'fulfilled' ? seamlessRecording(context, ambience.value) : undefined,

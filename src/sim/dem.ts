@@ -34,6 +34,25 @@ const REG = new Map<string, DemTile>()
 
 export const DEM_IDS = ['mountain', 'rift', 'coast', 'glacier', 'basin', 'fault'] as const
 
+/** Centre the Naivasha survey on the gorge east of the old hillside site.
+ * The offsets are exact pixels in both SRTM (36,30) and WorldCover (24,20).
+ * Crop symmetrically around that point so texture and CPU coordinates agree. */
+export function surveyWindow<T extends {width:number; height:number; span:number; data:Uint16Array|Uint8Array}>(id:string,tile:T):T {
+  if ((id!=='rift' && id!=='fault') || tile.span!==70000) return tile
+  // UCERF3 section 32 crosses 35.9°N at -120.454075°, 2.17 km west
+  // of the original Parkfield centre. Use whole cells on both rasters.
+  const dx=tile.width*(id==='fault' ? -32 : 24)/1024
+  const dz=id==='fault' ? 0 : tile.height*20/1024
+  const margin=Math.max(Math.abs(dx),Math.abs(dz))
+  const n=tile.width-2*margin
+  const data=tile.data.slice(0,n*n)
+  for (let row=0;row<n;row++) {
+    const start=(row+margin+dz)*tile.width+margin+dx
+    data.set(tile.data.subarray(start,start+n),row*n)
+  }
+  return {...tile,width:n,height:n,span:tile.span*n/tile.width,data}
+}
+
 export function registerDem(id: string, tile: DemTile) {
   REG.set(id, tile)
 }
@@ -89,6 +108,24 @@ export function demHeightClamped(id: string, x: number, z: number): number | nul
   const t = REG.get(id)
   if (!t) return null
   return sample(t, x, z, true)
+}
+
+// Uniform cubic B-spline reconstruction for the steep scarp. Unlike bilinear
+// interpolation this has continuous normals across the 45 m survey cells.
+function cubic(a:number,b:number,c:number,d:number,t:number) {
+  const u=1-t
+  return (a*u*u*u+b*(4-6*t*t+3*t*t*t)+c*(4-6*u*u+3*u*u*u)+d*t*t*t)/6
+}
+export function valleyHeight(x:number,z:number) {
+  const tile=REG.get('rift')
+  if (!tile) return null
+  const {width:n,span,data}=tile
+  const u=(x/span+.5)*n-.5,v=(z/span+.5)*n-.5
+  const i=Math.floor(u),j=Math.floor(v)
+  if (i<1 || j<1 || i>=n-2 || j>=n-2) return sample(tile,x,z,true)
+  const row=(k:number)=>cubic(data[k-1],data[k],data[k+1],data[k+2],u-i)
+  const k=j*n+i
+  return cubic(row(k-n),row(k),row(k+n),row(k+2*n),v-j)-tile.offset
 }
 
 /**
@@ -236,7 +273,7 @@ async function loadOne(id: string) {
   if (!binRes.ok) throw new Error(`${binRes.status} ${base}.bin`)
   const buf = await binRes.arrayBuffer()
   const data = new Uint16Array(buf)
-  registerDem(id, { ...meta, data })
+  registerDem(id, surveyWindow(id,{ ...meta, data }))
 }
 
 /**

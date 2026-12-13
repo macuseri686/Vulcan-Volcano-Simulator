@@ -127,6 +127,8 @@ export class Pyroclastic {
   private count: number
   active = false
   private t = 0
+  private sources: THREE.Vector3[] = []
+  private runoutScale = 1
 
   constructor(assets: AssetLibrary, private terrain: Terrain, count = 2400) {
     this.count = count
@@ -198,23 +200,26 @@ export class Pyroclastic {
     this.points.visible = false
   }
 
-  start(ventY: number, intensity: number) {
+  start(ventY: number, intensity: number, sources: readonly THREE.Vector3[] = [], runoutScale = 1) {
+    this.sources = sources.map(p=>p.clone())
+    this.runoutScale=runoutScale
     const rnd = mulberry32(4242 + Math.floor(intensity * 1000))
     this.parts = []
     for (let i = 0; i < this.count; i++) {
-      const ang = rnd() * Math.PI * 2
-      const speed = 35 + rnd() * 105 * (0.6 + intensity)
+      const source = sources[i%Math.max(1,sources.length)]
+      const ang = source ? Math.atan2(source.z,source.x)+(rnd()-.5)*.8 : rnd()*Math.PI*2
+      const speed = (35 + rnd() * 105 * (0.6 + intensity))*runoutScale
       this.parts.push({
-        x: (rnd() - 0.5) * 120,
-        y: ventY + 40 + rnd() * 120,
-        z: (rnd() - 0.5) * 120,
+        x: (source?.x ?? 0)+(rnd() - 0.5) * 120,
+        y: (source?.y ?? ventY) + 40 + rnd() * 120,
+        z: (source?.z ?? 0)+(rnd() - 0.5) * 120,
         vx: Math.cos(ang) * speed,
         vy: 8 + rnd() * 26,
         vz: Math.sin(ang) * speed,
         age: 0,
-        life: 5 + rnd() * 9,
+        life: (5 + rnd() * 9)*(sources.length ? 1.5 : 1),
         delay: rnd() * 9,
-        size: 55 + rnd() * 190,
+        size: (55 + rnd() * 190)*(sources.length ? 1.4 : 1),
         seed: rnd(),
       })
     }
@@ -245,6 +250,16 @@ export class Pyroclastic {
       const life = p.age - p.delay
       if (life > p.life) {
         alp[i] = 0
+        if (this.sources.length) {
+          // Sustained column-collapse currents, not one short puff at each
+          // rim sector. Fade out each parcel before quietly respawning it.
+          const source=this.sources[i%this.sources.length]
+          const a=Math.atan2(source.z,source.x)+(p.seed-.5)*.8
+          const speed=(80+p.seed*130)*this.runoutScale
+          p.x=source.x;p.y=source.y+30;p.z=source.z
+          p.vx=Math.cos(a)*speed;p.vz=Math.sin(a)*speed;p.vy=6
+          p.age=0;p.delay=p.seed*1.5
+        }
         continue
       }
 
@@ -254,7 +269,7 @@ export class Pyroclastic {
       p.vx += -gx * 42 * dt
       p.vz += -gz * 42 * dt
       p.vy -= 11 * dt
-      const drag = 1 - 0.5 * dt
+      const drag = 1 - (this.sources.length ? .10 : .5) * dt
       p.vx *= drag
       p.vz *= drag
 
@@ -271,10 +286,10 @@ export class Pyroclastic {
       }
 
       const lifeN = life / p.life
-      const hot = 1 - smooth(lifeN, 0.0, 0.22)
-      col[i * 3] = 0.095 + hot * 0.30
-      col[i * 3 + 1] = 0.085 + hot * 0.07
-      col[i * 3 + 2] = 0.080 + hot * 0.012
+      const hot = this.sources.length ? 0 : 1 - smooth(lifeN, 0.0, 0.22)
+      col[i * 3] = (this.sources.length ? .15 : .095) + hot * 0.30
+      col[i * 3 + 1] = (this.sources.length ? .14 : .085) + hot * 0.07
+      col[i * 3 + 2] = (this.sources.length ? .13 : .080) + hot * 0.012
       siz[i] = p.size * (0.8 + lifeN * 1.5)
       alp[i] = smooth(lifeN, 0, 0.06) * (1 - smooth(lifeN, 0.55, 1)) * 0.22 * intensity
       pos[i * 3] = p.x
@@ -806,7 +821,10 @@ export class LavaJet {
     for (let i = 0; i < this.molten.count; i++) this.molten.setColorAt(i, new THREE.Color(1, 0.28, 0.015))
   }
 
-  start(vents: THREE.Vector3[], intensity: number, rate: number, power: number, spread: number) {
+  private fissure = false
+
+  start(vents: THREE.Vector3[], intensity: number, rate: number, power: number, spread: number, fissure=false) {
+    this.fissure=fissure
     for (const particle of this.parts) particle.alive = false
     this.alphas.fill(0)
     this.points.geometry.attributes.aAlpha.needsUpdate = true
@@ -879,15 +897,20 @@ export class LavaJet {
       const vent = this.vents[ventIndex]
       p.alive = true
       const a = rnd() * Math.PI * 2
-      const r = rnd() * rnd() * 55
+      const r = rnd() * rnd() * (this.fissure ? 11 : 55)
       p.x = vent.x + Math.cos(a) * r
       p.y = vent.y + 6 + rnd() * 18
       p.z = vent.z + Math.sin(a) * r
+      if (this.fissure) {
+        p.z+=(rnd()-.5)*(this.vents.length>4 ? 54 : 19)
+        p.y=vent.y+2
+      }
       const central = rnd() < 0.68
       const side = central ? 0.08 + rnd() * 0.18 : this.spread
       p.vx = Math.cos(a) * this.power * side * (0.25 + rnd() * 0.9)
       p.vz = Math.sin(a) * this.power * side * (0.25 + rnd() * 0.9)
       p.vy = this.power * (central ? 1.1 + rnd() * 1.0 : 0.55 + rnd() * 0.9)
+      if (this.fissure) p.vy*=.66+.48*this.ventActivity[ventIndex]+.28*(1-smoothstep(2,16,this.vents.length))
       p.age = 0
       p.life = 1.1 + rnd() * 2.6
       p.size = rnd() < 0.85 ? 0.7 + rnd() * 2.1 : 2.8 + rnd() * 3.8

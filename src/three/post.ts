@@ -148,7 +148,6 @@ export class PostFX {
     const u = this.atmosphere.uniforms
     u.tDepth.value = this.composer.readBuffer.depthTexture
     u.uInverseProjection.value.copy(this.camera.projectionMatrixInverse)
-    u.uProjection.value.copy(this.camera.projectionMatrix)
     u.uCameraWorld.value.copy(this.camera.matrixWorld)
     u.uCamera.value.copy(this.camera.position)
     this.composer.render(dt)

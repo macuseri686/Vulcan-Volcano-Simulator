@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { farTreeScale, useFarForest } from './forestLod'
+import { farTreeScale, treeFooting } from './forestLod'
 import { forestCanGrow } from '../three/forestGround'
 
 describe('forest LOD and clearing', () => {
@@ -10,9 +10,11 @@ describe('forest LOD and clearing', () => {
     expect(forestCanGrow(.4, .6)).toBe(false)
   })
 
-  it('changes to the far representation only beyond the LOD distance', () => {
-    expect(useFarForest(6000 ** 2)).toBe(false)
-    expect(useFarForest(6001 ** 2)).toBe(true)
+  it('keeps trees on terraces but off walls, narrow rims and diagonal scarps', () => {
+    expect(treeFooting(1900,1903,1897,1901,1899,true)).toBe(true)
+    expect(treeFooting(1900,1920,1880,1900,1900,false)).toBe(false)
+    expect(treeFooting(1900,1891,1891,1900,1900,true)).toBe(false)
+    expect(treeFooting(1900,1906,1894,1906,1894,true)).toBe(false)
   })
 
   it('keeps distant tree cards legible without enlarging the near stand', () => {

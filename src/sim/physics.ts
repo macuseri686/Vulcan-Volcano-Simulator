@@ -1,6 +1,7 @@
 import type { EnvironmentDef, Params, VolcanoType } from './data'
 import { clamp } from '../lib/noise'
 import { hasSummitSnow } from './terrainMath'
+import { fissureBudget } from './fissure'
 
 export type EruptionStyle =
   | 'Hawaiian'
@@ -77,6 +78,12 @@ export function computeDerived(
     100,
   )
 
+  let lavaRate =
+    params.supply * (1 - explosivity / 130) * (0.35 + (78 - params.silica) / 45)
+  if (type.id === 'fissure') lavaRate *= 1.5
+  if (type.id === 'submarine') lavaRate *= 0.55
+  lavaRate = Math.max(0.02, lavaRate)
+
   const area = Math.PI * Math.pow(params.conduit / 2, 2)
   let massRate =
     area *
@@ -84,7 +91,9 @@ export function computeDerived(
     (0.4 + params.volatiles * 0.35) *
     (1 - params.degassing / 160) *
     45
-  if (type.id === 'fissure') massRate *= 1.6
+  // Effusive rifts are supply limited. A conduit-wide blast flux sustained
+  // for the entire eruption would report far more rock than was supplied.
+  if (type.id === 'fissure') massRate = lavaRate * 2400
   if (type.id === 'caldera') massRate *= 1.25
   massRate = Math.max(1500, massRate)
 
@@ -131,17 +140,13 @@ export function computeDerived(
   }
   columnKm = clamp(columnKm, 0.25, 45)
 
-  let lavaRate =
-    params.supply * (1 - explosivity / 130) * (0.35 + (78 - params.silica) / 45)
-  if (type.id === 'fissure') lavaRate *= 1.5
-  if (type.id === 'submarine') lavaRate *= 0.55
-  lavaRate = Math.max(0.02, lavaRate)
-
-  const flowKm = clamp(
+  const rateLimit = clamp(
     0.9 * Math.pow(lavaRate, 0.62) * (1 - explosivity / 150),
     0.15,
     48,
   )
+  const flowKm = type.id==='fissure'
+    ? Math.min(rateLimit,fissureBudget(lavaRate,params.duration).length/1000) : rateLimit
   const hazardKm = Math.max(flowKm, columnKm * 0.7, vei * 1.4 + 1.2)
   const so2Kt = volumeKm3 * params.volatiles * 55 + params.water * 0.05
   const ashMm = (volumeKm3 * 9000) / 231
@@ -180,7 +185,8 @@ export function computeDerived(
             : style === 'Vulcanian'
               ? `Short violent blasts; ash to ${columnKm.toFixed(0)} km.`
               : style === 'Hawaiian'
-                ? `Fountains and ${flowKm.toFixed(1)} km flows. Little ash.`
+                ? type.id==='fissure' ? 'Basalt fountains feed channels. Terrain can shorten the estimated runout.'
+                  : `Fountains and ${flowKm.toFixed(1)} km flows. Little ash.`
                 : `Bursts of scoria; ash to ${columnKm.toFixed(1)} km.`
 
   return {

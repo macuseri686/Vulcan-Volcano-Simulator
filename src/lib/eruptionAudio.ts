@@ -1,5 +1,6 @@
-import { clamp, mulberry32 } from './noise'
-import { catastrophicEruption, volcanoMix, type SoundLayer, type VolcanoSoundState } from './volcanoSound'
+import { clamp, mulberry32, smoothstep } from './noise'
+import { activeFissures, eruptionRiftTime, ruptureEnd } from '../sim/fissure'
+import { acousticDistance, catastrophicEruption, volcanoMix, type SoundLayer, type VolcanoSoundState } from './volcanoSound'
 import type { VolcanoRecordings } from './volcanoRecordings'
 
 type NoiseColor = 'white' | 'pink' | 'brown' | 'deep'
@@ -129,6 +130,10 @@ export class EruptionAudioEngine {
   private recordedRumble: Bed | null = null
   /** Ongoing eruption roar bed, from volcano-roar.ogg. */
   private recordedRoar: Bed | null = null
+  private rockfalls?: Bed
+  private fountains?: Bed
+  private nextBreak = 0
+  private quakeStarted = false
 
   constructor(private context: BaseAudioContext, destination: AudioNode) {
     this.buffers = {
@@ -169,6 +174,12 @@ export class EruptionAudioEngine {
 
   setRecordings(recordings: VolcanoRecordings) {
     if (this.disposed) return
+    for (const bed of [this.rockfalls,this.fountains,this.recordedRoar]) {
+      if (!bed) continue
+      bed.source.stop()
+      for (const node of Object.values(bed)) node.disconnect()
+    }
+    this.recordedRoar=null
     if (this.recordedBed) {
       this.recordedBed.source.stop()
       for (const node of Object.values(this.recordedBed)) node.disconnect()
@@ -200,6 +211,8 @@ export class EruptionAudioEngine {
       return { source, highpass, filter, gain, pan }
     }
     if (recordings.rumble) this.recordedRumble = recorded(recordings.rumble, 18, 520)
+    this.rockfalls=recordings.rockfalls && recorded(recordings.rockfalls,26,8000)
+    this.fountains=recordings.fountains && recorded(recordings.fountains,28,9500)
     if (recordings.roar) this.recordedRoar = recorded(recordings.roar, 24, 1400)
     if (!recordings.ambience) return
     const source = this.context.createBufferSource()
@@ -235,6 +248,36 @@ export class EruptionAudioEngine {
     const mix = volcanoMix(state)
     const catastrophic = catastrophicEruption(state.kind, state.style)
     const forming = state.phase === 'forming'
+    const rift=state.kind==='fissure'
+    const fieldAudio=rift && this.rockfalls && this.fountains
+    const p=state.progress
+    const activity=rift && (forming || state.phase==='erupting' && p>=0)
+      ? activeFissures(forming ? p : eruptionRiftTime(p)).length : 0
+    const distance=acousticDistance(state.distance)
+    const failure=rift && forming ? smoothstep(.014,.029,p)*(1-smoothstep(ruptureEnd-.1,ruptureEnd,p)) : 0
+    // Hand off from the initial slip to a looping tremor. Track geological
+    // progress, including slow frames, until the last splay has settled.
+    const tremor=rift && forming ? distance*smoothstep(.014,.048,p)*
+      (1-smoothstep(ruptureEnd,ruptureEnd+.055,p))*(.86+.24*variation(state.time*.73,17)) : 0
+    // First slip precedes the falling blocks. Stagger the impacts so the
+    // shudder carries through the recorded talus without an explosion.
+    if (!forming) this.quakeStarted=false
+    if (rift && forming && !this.quakeStarted && p>=.014 && p<.12) {
+      this.quakeStarted=true
+      this.shot('deep',24,175,5.6,distance*1.6,mix.pan,now,.12,85,1.1)
+      this.shot('brown',42,320,3.4,distance*1.25,mix.pan,now+.1,.05,120,.7)
+      for (const delay of [.32,.56,1.04,1.26,1.93,2.62]) {
+        const pan=mix.pan+(this.random()-.5)*.65
+        const level=distance/(1+delay*.65)
+        this.shot('brown',37,760,1.2,level,pan,now+delay,.015,140,.09)
+        this.shot(this.recordings.fracture?'fracture':'pink',95,2800,.34,
+          level*.65,pan,now+delay+.04,.003,680,.11)
+      }
+    }
+    const jet=activity ? (.42+.56*Math.sqrt(activity/70))*clamp(state.lavaRate/85,.35,1.15) : 0
+    this.rockfalls?.gain.gain.setTargetAtTime(failure*distance*2.7,now,.24)
+    this.fountains?.gain.gain.setTargetAtTime(jet*distance,now,.38)
+    this.fountains?.pan.pan.setTargetAtTime(mix.pan,now,.35)
     const deepRumble = catastrophic || forming || state.kind === 'shield'
     this.air.frequency.setTargetAtTime(mix.cutoff, now, 0.35)
     let rumbleLevel = 0
@@ -254,7 +297,8 @@ export class EruptionAudioEngine {
       const transition = catastrophic && (layer === 'rumble' || layer === 'jet')
         ? 0.35 + Math.min(1, Math.max(0, (now - this.blastStarted - 0.8) / 5.2)) * 0.65
         : 1
-      const gain = mix.levels[layer] * weight * swell * transition *
+      const gain = layer==='rumble' && rift && forming ? tremor :
+        mix.levels[layer] * weight * swell * transition * (fieldAudio ? .08 : 1) *
         (modulated ? modulation.amplitude : 1)
       if (layer === 'jet') {
         // A broad low-mid exhaust roar, not a thin band of wind-like hiss.
@@ -294,7 +338,8 @@ export class EruptionAudioEngine {
         bed.gain.gain.setTargetAtTime(bed === sustained ? bedLevel : 0, now, 0.32)
         if (bed === sustained) bed.pan.pan.setTargetAtTime(mix.pan, now, 0.4)
       }
-      this.beds.get('rumble')!.gain.gain.setTargetAtTime(0, now, 0.32)
+      // Retain a low-frequency foundation beneath the field recording.
+      this.beds.get('rumble')!.gain.gain.setTargetAtTime(sustained ? tremor*.52 : rumbleLevel, now, 0.32)
     }
     if (this.recordedBed) {
       const bed = this.recordedBed
@@ -305,6 +350,7 @@ export class EruptionAudioEngine {
       bed.pan.pan.setTargetAtTime(mix.pan, now, 0.3)
       bed.source.playbackRate.setTargetAtTime(0.72 + variation(state.time * 0.38, 61) * 0.15, now, 0.4)
     }
+    if (fieldAudio) return
     if (mix.levels.lava > 0.025 && now >= this.nextPop) {
       const bubbly = forming || state.kind === 'shield' || state.kind === 'submarine'
       this.shot(bubbly ? 'brown' : 'pink', 60, bubbly ? 420 : 1900,
@@ -338,9 +384,30 @@ export class EruptionAudioEngine {
     this.lastSurge = mix.surge
   }
 
+  /** Brittle fracture, low slab impact, then a scattered trail of scree. */
+  fracture(distance:number,pan:number,strength:number) {
+    const now=this.context.currentTime
+    const gain=acousticDistance(distance)*strength*(.7+this.random()*.6)
+    if (this.recordings.fracture) {
+      if (now<this.nextBreak) return
+      this.nextBreak=now+.7+this.random()*2.6
+      this.rockfalls?.pan.pan.setTargetAtTime(clamp(pan,-1,1),now,.2)
+      this.shot('fracture',45,5300,.22,gain*.58,pan,now,.003,1800,.32)
+      return
+    }
+    this.shot('pink',130,3400,.19,gain*.52,pan,now,.002,360)
+    this.shot('brown',35,610,.95,gain*.85,pan,now+.045,.014,110)
+    for (let i=0;i<4;i++) {
+      const delay=.09+i*.096+this.random()*.105
+      this.shot('pink',230,2700+this.random()*1300,.12+this.random()*.2,
+        gain*(.22-i*.04),pan+(this.random()-.5)*.2,now+delay,.003,550)
+    }
+  }
+
   /** Triggered by the opening visual event, never by a UI button or a watcher. */
   blast(state: VolcanoSoundState, weight = 1, when = this.context.currentTime) {
     if (this.disposed) return
+    if (state.kind==='fissure' && this.fountains) return
     const key = `${state.kind}:${state.style}`
     if (key !== this.key) {
       this.reset()
@@ -415,14 +482,14 @@ export class EruptionAudioEngine {
   }
 
   private shot(
-    color: SourceColor | 'recordedBlast' | 'recordedImpact', high: number, low: number, duration: number, level: number,
+    color: SourceColor | 'recordedBlast' | 'recordedImpact' | 'fracture', high: number, low: number, duration: number, level: number,
     pan: number, when: number, attack = 0.003, endLow = low, hold = 0,
   ) {
     if (level < 0.001 || this.voices.size >= 32 || this.disposed) return
     const source = this.context.createBufferSource()
-    source.buffer = color === 'recordedImpact' ? this.recordings.impact!
+    source.buffer = color==='fracture' ? this.recordings.fracture! : color === 'recordedImpact' ? this.recordings.impact!
       : color === 'recordedBlast' ? this.recordings.blast! : this.buffers[color]
-    const recorded = color === 'recordedBlast' || color === 'recordedImpact'
+    const recorded = color === 'recordedBlast' || color === 'recordedImpact' || color==='fracture'
     source.loop = color !== 'pressure' && !recorded
     source.playbackRate.value = color === 'recordedImpact' ? 0.80
       : color === 'recordedBlast' ? 0.88 : 0.82 + this.random() * 0.35
@@ -469,7 +536,7 @@ export class EruptionAudioEngine {
       bed.gain.gain.setValueAtTime(level, now)
       bed.gain.gain.setTargetAtTime(0, now, 0.035)
     }
-    for (const bed of [this.recordedBed, this.recordedRumble, this.recordedRoar]) {
+    for (const bed of [this.recordedBed, this.recordedRumble, this.recordedRoar,this.rockfalls,this.fountains]) {
       if (!bed) continue
       const gain = bed.gain.gain
       const level = gain.value
@@ -485,6 +552,8 @@ export class EruptionAudioEngine {
       voice.source.stop(now + 0.04)
     }
     this.lastUpdate = -Infinity
+    this.nextBreak=0
+    this.quakeStarted=false
     this.nextPop = this.nextGravel = this.nextBurst = this.nextSteam = now + 0.3
     this.lastSurge = 0
     this.blastStarted = -Infinity
@@ -501,6 +570,12 @@ export class EruptionAudioEngine {
       for (const node of Object.values(bed)) node.disconnect()
     }
     this.beds.clear()
+    for (const bed of [this.rockfalls,this.fountains]) {
+      if (!bed) continue
+      bed.source.stop()
+      for (const node of Object.values(bed)) node.disconnect()
+    }
+    this.rockfalls=this.fountains=undefined
     if (this.recordedBed) {
       this.recordedBed.source.stop()
       for (const node of Object.values(this.recordedBed)) node.disconnect()

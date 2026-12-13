@@ -1,12 +1,15 @@
 import * as THREE from 'three'
+import { calderaEruption, calderaVentSites, calderaBoundaryPoint } from '../sim/calderaSequence'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import type { EnvironmentDef, Params, VolcanoType, VolcanoKind } from '../sim/data'
 import { ENV_BY_ID, TYPE_BY_ID } from '../sim/data'
 import { demSpan, loadDems } from '../sim/dem'
+import { loadTerrainAO } from '../sim/terrainAO'
 import { loadCraterSurvey } from '../sim/craterSurvey'
 import { landCoverAt, loadLandCover } from '../sim/landcover'
 import { computeDerived, type Derived } from '../sim/physics'
-import { fissureTrace, WORLD_RADIUS } from '../sim/terrainMath'
+import { activeFissures, eruptionRiftTime, fieldAt } from '../sim/fissure'
+import { RiftMelt } from './riftMelt'
 import type { Phase, Quality } from '../sim/store'
 import { clamp, smoothstep } from '../lib/noise'
 import type { GlassPanel } from '../lib/glassPanels'
@@ -20,12 +23,11 @@ import { BlastCloud } from './blastCloud'
 import { TerrainFragments } from './terrainFragments'
 import { Forest } from './forest'
 import { Landscape } from './landscape'
-import { RiftFractures } from './riftFractures'
 import { LavaSystem } from './lava'
 import { AshFall, Pyroclastic, Fountains, LavaJet, Debris, Lightning, Shockwave } from './effects'
 import { PostFX } from './post'
 import { AdaptiveResolution } from './adaptiveResolution'
-import { openingBlast, resetVolcanoAudio, updateVolcanoAudio, updateWeatherAudio, weatherThunder } from '../lib/audio'
+import { fractureSound, openingBlast, resetVolcanoAudio, updateVolcanoAudio, updateWeatherAudio, weatherThunder } from '../lib/audio'
 import type { VolcanoSoundState } from '../lib/volcanoSound'
 import { FORMATION_SECONDS } from '../sim/timing'
 import { MagmaInterior } from './magmaInterior'
@@ -42,7 +44,7 @@ export interface SceneCallbacks {
   onPhase: (phase: Phase) => void
   onProgress: (progress: number) => void
   onTelemetry: (t: { pressure: number; temperature: number; plume: number; tremor: number; tilt: number; fps: number }) => void
-  onEruptionEnd: () => void
+  onEruptionEnd: (runoutKm?:number) => void
   onResolutionScale: (scale: number) => void
 }
 
@@ -56,8 +58,8 @@ export class VolcanoScene {
   post!: PostFX
   assets!: AssetLibrary
   terrain!: Terrain
+  private riftMelt!: RiftMelt
   landscape!: Landscape
-  riftFractures!: RiftFractures
   skyRig!: SkyRig
   clouds!: CloudDeck
   water!: Water
@@ -112,6 +114,10 @@ export class VolcanoScene {
   private prewarmBlast() {
     const damage = this.openingDamage()
     if (damage <= this.terrain.blastDamageValue + 0.01) return
+    if (this.type.id === 'caldera') {
+      this.terrain.prepareBlastField(damage)
+      return
+    }
     this.fragments.prepare(this.terrain, damage)
     this.fragments.prepareStep(3)
     this.terrain.prepareBlastField(damage)
@@ -126,6 +132,7 @@ export class VolcanoScene {
   private scarStart = 0
   private scarTarget = 0
   private scarFinished = true
+  private calderaCurrentsStarted = false
   private intensity = 0
   private ashLevel = 0
   private lavaHeat = 0
@@ -153,7 +160,10 @@ export class VolcanoScene {
   private disposed = false
   private started = false
   private roam = false
+  private dive = true
+  private lookDrag: { id:number; x:number; y:number } | null = null
   private autoOrbit = true
+  private showChamber = true
   private keys = new Set<string>()
   private waveT = -1
   private waveStrength = 0
@@ -220,6 +230,9 @@ export class VolcanoScene {
     this.controls.target.set(0, 900, 0)
 
     canvas.addEventListener('pointerdown', this.cancelTween)
+    canvas.addEventListener('pointerdown', this.beginLook, true)
+    canvas.addEventListener('pointermove', this.dragLook)
+    canvas.addEventListener('lostpointercapture', this.endLook)
 
     this.resizeObserver = new ResizeObserver(() => this.resize())
     this.resizeObserver.observe(canvas.parentElement || canvas)
@@ -227,7 +240,7 @@ export class VolcanoScene {
 
   async init() {
     this.assets = new AssetLibrary(this.renderer)
-    await Promise.all([this.assets.init(), loadDems(), loadLandCover(), loadCraterSurvey()])
+    await Promise.all([this.assets.init(), loadDems(), loadLandCover(), loadCraterSurvey(), loadTerrainAO()])
 
     this.scene.fog = new THREE.FogExp2(this.env.fogColor, this.env.fogDensity)
     this.skyRig = new SkyRig(this.renderer, this.scene, this.assets, this.env)
@@ -237,6 +250,8 @@ export class VolcanoScene {
     this.scene.add(this.clouds.layer)
     this.terrain = new Terrain(this.assets)
     this.scene.add(this.terrain.mesh)
+    this.riftMelt=new RiftMelt(this.terrain)
+    this.scene.add(this.riftMelt.mesh)
     this.groundDetail = new GroundDetail(this.terrain, this.assets)
     this.scene.add(this.groundDetail.mesh)
     this.weather = new WeatherSystem(this.scene)
@@ -252,8 +267,6 @@ export class VolcanoScene {
       console.warn('[forest] Tree models unavailable; showing land cover only', error)
     }
     this.scene.add(this.forest.group)
-    this.riftFractures = new RiftFractures(this.terrain)
-    this.scene.add(this.riftFractures.group)
 
     this.water = new Water(this.assets, this.terrain)
     this.water.linkSky(this.skyRig.sky.material.uniforms)
@@ -291,6 +304,8 @@ export class VolcanoScene {
     this.post.rainGlass.setWeather(this.weather.kind)
 
     this.buildWorld(true)
+    // Allocate the comparison depth texture before the first warm-up draw.
+    this.updateSun()
     this.resize()
     this.applyQuality()
     this.parkPointLights()
@@ -355,6 +370,40 @@ export class VolcanoScene {
 
   private cancelTween = () => {
     this.tween = null
+  }
+
+  private beginLook = (e: PointerEvent) => {
+    if (!this.roam || e.button !== 0 || !e.isPrimary) return
+    e.stopImmediatePropagation()
+    this.canvas.setPointerCapture(e.pointerId)
+    this.lookDrag = { id:e.pointerId, x:e.clientX, y:e.clientY }
+  }
+
+  private endLook = () => { this.lookDrag = null }
+
+  private dragLook = (e: PointerEvent) => {
+    const drag = this.lookDrag
+    if (!this.roam || !drag || drag.id !== e.pointerId) return
+    const radians = this.camera.fov * DEG / Math.max(1,this.canvas.clientHeight)
+    const rotation = new THREE.Euler().setFromQuaternion(this.camera.quaternion,'YXZ')
+    rotation.y -= (e.clientX-drag.x)*radians
+    rotation.x = clamp(rotation.x-(e.clientY-drag.y)*radians,-1.566,1.566)
+    drag.x=e.clientX
+    drag.y=e.clientY
+    const range=this.controls.target.distanceTo(this.camera.position)
+    this.camera.quaternion.setFromEuler(rotation)
+    this.camera.getWorldDirection(this.controls.target).multiplyScalar(range).add(this.camera.position)
+  }
+
+  private get trackingVent() {
+    return this.dive && !this.roam && this.env.id==='ocean' &&
+      (this.type.id==='submarine' || this.type.id==='fissure')
+  }
+
+  setDive(on:boolean) {
+    if (on===this.dive) return
+    this.dive=on
+    this.frameCamera()
   }
 
   private buildWorld(intro = false) {
@@ -441,12 +490,14 @@ export class VolcanoScene {
     if (!this.roam) this.controls.maxPolarAngle = 1.9
     // A roaming operator has the camera; do not yank it away from them.
     if (this.roam) return
+    if (this.trackingVent && this.ventY < this.env.seaLevel-20) return
     // Prefer the open face of St. Helens. Other types keep the across-wind
     // bearing so the umbrella is seen face-on.
     const windAz = Math.atan2(this.windDir.y, this.windDir.x)
     const strato = this.type.id === 'strato'
     const caldera = this.type.id === 'caldera'
-    const baseAz = strato || caldera ? this.type.camera.azimuth * DEG : windAz - Math.PI * 0.34
+    const fissure = this.type.id === 'fissure'
+    const baseAz = strato || caldera || fissure ? this.type.camera.azimuth * DEG : windAz - Math.PI * 0.34
     // Stay close enough that the edifice is the subject, not a postage stamp.
     // Distance is anchored to the mountain, not the column: a 40 km Plinian
     // plume must run out of the top of the frame, not push the camera into
@@ -455,7 +506,7 @@ export class VolcanoScene {
       Math.max(
         this.type.camera.distance * (caldera ? 0.92 : strato ? 0.9 : 1),
         col * (strato ? 0.40 : 0.55) + 600,
-        (caldera ? this.type.profile.crater * 2.5 : this.type.profile.radius * 1.2) + 400,
+        (caldera ? this.type.profile.crater * 2.5 : this.type.profile.radius * (fissure ? .8 : 1.2)) + 400,
       ),
       2400,
       11500,
@@ -469,7 +520,7 @@ export class VolcanoScene {
     let az = baseAz
     // See the vent and spillway from above the breached side, rather than
     // sacrificing the entire mountain to a low-angle plume-only shot.
-    const summitClearance = caldera ? dist * 0.65
+    const summitClearance = fissure ? dist*.48 : caldera ? dist * 0.65
       : strato ? Math.max(1100, dist * 0.36) : Math.min(col * 0.08, 1600)
     let camY = this.ventY + summitClearance
     let bestScore = Infinity
@@ -527,8 +578,9 @@ export class VolcanoScene {
   private frameCamera(intro = false) {
     if (this.roam && !intro) return
     const t = this.type
+    this.controls.minDistance=this.trackingVent ? 16 : 500
     if (!this.roam) this.controls.maxPolarAngle = 1.525
-    const targetY = this.baseY + t.profile.height * 0.46
+    const targetY = this.baseY + t.profile.height * (t.id==='fissure' ? .08 : .46)
     const target = new THREE.Vector3(0, targetY, 0)
     // The console covers roughly the outer 40% of the canvas, so the subject
     // has to be framed inside the open centre of the window, not the full
@@ -536,14 +588,25 @@ export class VolcanoScene {
     // surrounding ranges are the point, and a valley floor seen from 10°
     // is just a wall of foreground.
     const real = demSpan(this.env.id) > 0
-    const d = this.env.id === 'rift'
+    const d = t.id==='fissure' ? t.camera.distance*.73 : this.env.id === 'rift'
       ? Math.max(12000, t.camera.distance * 1.5)
       : t.id === 'strato' ? t.camera.distance * 1.28
       : t.camera.distance * (real ? 1.5 : 1.32)
     // View the real Hawaiian coast toward the sea, and look along the
     // north-south axis of the Kenya Rift rather than across a near ridge.
-    const az = (this.env.id === 'coast' ? 225 : this.env.id === 'rift' ? 90 : t.camera.azimuth) * DEG
+    const az = (t.id==='fissure' ? (this.env.id==='fault' ? 68 : 114) : this.env.id === 'coast' ? 225 : this.env.id === 'rift' ? 90 : t.camera.azimuth) * DEG
     const pos = this.placeCamera(target, d, t.camera.elevation + (real ? 7 : 0), az)
+    if (this.trackingVent) {
+      const source=t.id==='fissure' ? fieldAt(this.env.id).feeds[0] : {x:0,z:0}
+      target.set(source.x,this.terrain.renderedHeight(source.x,source.z)+8,source.z)
+      if (target.y<0) {
+        pos.copy(target).add(new THREE.Vector3(122,98,104))
+        pos.y=Math.max(pos.y,this.terrain.renderedHeight(pos.x,pos.z)+35)
+      }
+    } else if (this.env.water && target.y<0) {
+      target.y=this.env.seaLevel
+      pos.y=Math.max(pos.y,650)
+    }
 
     const fromPos = intro
       ? new THREE.Vector3(pos.x * 1.55, pos.y + 3200, pos.z * 1.55)
@@ -630,7 +693,7 @@ export class VolcanoScene {
 
   private applyCloudCoverage(env: EnvironmentDef) {
     // Coverage is a density threshold: higher means clearer sky.
-    const cov = env.hdri === 'overcast' ? 0.26 : env.hdri === 'sunset' ? 0.34 : 0.40
+    const cov = env.id === 'rift' ? .56 : env.hdri === 'overcast' ? 0.26 : env.hdri === 'sunset' ? 0.34 : 0.40
     const weather = this.weather?.kind ?? 'clear'
     this.clouds.setCoverage(weather === 'clear' ? cov : WEATHER[weather].cover)
     this.clouds.setWeather(weather, env.platform)
@@ -653,6 +716,11 @@ export class VolcanoScene {
     else this.clouds.setCoverage(WEATHER[weather].cover)
   }
 
+  setShowChamber(on: boolean) {
+    this.showChamber = on
+    if (!on) this.interior.hide()
+  }
+
   setAutoOrbit(on: boolean) {
     this.autoOrbit = on
     if (!this.roam) this.controls.autoRotate = on && this.phase !== 'erupting'
@@ -667,21 +735,24 @@ export class VolcanoScene {
    * (wheel still zooms). The auto camera keeps its hands off while it is on.
    */
   setRoam(on: boolean) {
+    const wasRoaming=this.roam
     this.roam = on
+    this.lookDrag=null
     if (on) {
       this.tween = null
       this.controls.autoRotate = false
-      this.controls.minDistance = 120
+      this.controls.minDistance = 1
       this.controls.maxDistance = 120000
       this.controls.minPolarAngle = 0.001
       this.controls.maxPolarAngle = Math.PI - 0.001
     } else {
       this.keys.clear()
-      this.controls.minDistance = 500
+      this.controls.minDistance = this.trackingVent ? 16 : 500
       this.controls.maxDistance = 42000
       this.controls.minPolarAngle = 0
       this.controls.maxPolarAngle = this.phase === 'erupting' ? 1.9 : 1.525
       this.controls.autoRotate = this.autoOrbit && this.phase !== 'erupting'
+      if (wasRoaming && this.trackingVent) this.frameCamera()
     }
   }
 
@@ -701,7 +772,7 @@ export class VolcanoScene {
     if (k === 'shift') this.keys.delete('shift')
   }
 
-  private onBlur = () => this.keys.clear()
+  private onBlur = () => { this.keys.clear(); this.lookDrag=null }
 
   private moveRoam(dt: number) {
     const k = this.keys
@@ -814,9 +885,11 @@ export class VolcanoScene {
     this.scarFinished = true
     this.intensity = 0
     this.derived = computeDerived(this.type, this.params, this.env)
-    this.erupDur = 28 + this.derived.vei * 2.4
+    this.erupDur = this.type.id==='fissure' ? 35+Math.sqrt(this.params.duration)*5 : 28 + this.derived.vei * 2.4
     const damage = this.openingDamage()
-    this.preparingBlast = damage > this.scarStart + 0.01
+    this.calderaCurrentsStarted = false
+    this.preparingBlast = this.type.id !== 'caldera' && damage > this.scarStart + 0.01
+    if (this.type.id === 'caldera') this.terrain.prepareBlastField(damage)
     if (this.preparingBlast) this.fragments.prepare(this.terrain, damage)
     if (!this.roam) this.controls.autoRotate = false
 
@@ -827,6 +900,9 @@ export class VolcanoScene {
     this.pyro.stop()
 
     this.frameEruption()
+    // Prepare the rift channels during the approach. Never reveal a whole
+    // length of already elapsed flow on the first frame of a late build.
+    if (this.type.id==='fissure') this.buildLava()
     this.callbacks.onPhase('erupting')
     this.callbacks.onProgress(0)
 
@@ -859,11 +935,13 @@ export class VolcanoScene {
     const style = this.derived.style
     const damage = this.openingDamage()
     if (damage > this.scarStart + 0.01) {
-      this.fragments.start(this.terrain, damage)
+      // A silicic caldera roof subsides; it is not a carpet of upward-ejected
+      // terrain wedges. Preserve excavation ejecta for the other archetypes.
+      if (this.type.id !== 'caldera') this.fragments.start(this.terrain, damage)
       this.scarTarget = damage
       this.scarFinished = false
     }
-    if (this.scarFinished) this.buildLava()
+    if (this.scarFinished && this.type.id!=='fissure') this.buildLava()
     const explosive =
       style === 'Plinian' ||
       style === 'Ultra-Plinian' ||
@@ -904,7 +982,11 @@ export class VolcanoScene {
       power = 74
       spread = 0.5
     }
-    if (this.type.id === 'fissure') rate *= 1.7
+    if (this.type.id === 'fissure') {
+      rate *= 1.7
+      power = 45
+      spread = .32
+    }
     if (this.type.id === 'cinder') {
       rate *= 0.22
       power *= 0.72
@@ -918,15 +1000,9 @@ export class VolcanoScene {
       rate *= 1.20
       power *= 1.22
     }
-    // A ring-fissure caldera opens along its whole circumference, so the
-    // fountains are spread across the ring and each one is fed hard.
-    if (this.type.id === 'caldera') {
-      rate *= 1.9
-      power *= 1.45
-      spread = Math.max(spread, 0.52)
-    }
-    this.jet.start(vents, this.derived.intensity, rate, power, spread)
-    if ((style === 'Hawaiian' || style === 'Strombolian') && this.type.id !== 'cinder') {
+    if (this.type.id !== 'caldera' && vents.length) this.jet.start(vents, this.derived.intensity, rate, power, spread,this.type.id==='fissure')
+    else this.jet.stop()
+    if ((style === 'Hawaiian' || style === 'Strombolian') && !['cinder','caldera','fissure'].includes(this.type.id)) {
       this.fountains.start(vents[0], this.derived.intensity)
     }
 
@@ -945,13 +1021,13 @@ export class VolcanoScene {
                 : 40
       this.debris.start(this.ventY, this.derived.intensity, count, this.terrain)
     }
-    if (
+    if (this.type.id !== 'caldera' && (
       style === 'Plinian' ||
       style === 'Ultra-Plinian' ||
       style === 'Vulcanian' ||
       style === 'Peléan' ||
       style === 'Surtseyan'
-    ) {
+    )) {
       this.pyro.start(this.ventY, this.derived.intensity)
     }
     if (
@@ -963,6 +1039,12 @@ export class VolcanoScene {
   }
 
   private buildLava() {
+    if (this.type.id === 'caldera') {
+      // This archetype depicts an ash-rich silicic episode. Post-collapse
+      // lava domes/lakes belong to a later geological interval.
+      this.lava.reset()
+      return
+    }
     this.lava.beginBuild(this.terrain, this.type, this.env, this.params, this.derived,
       Math.atan2(this.camera.position.z, this.camera.position.x))
     this.jet.setVents(this.eruptionVents())
@@ -975,29 +1057,16 @@ export class VolcanoScene {
     const height = (x: number, z: number) =>
       forming ? this.terrain.analyticProgress(x, z) : this.terrain.analytic(x, z)
     if (t.id === 'fissure') {
-      // Closely spaced vents make the nearby fissure read as a curtain of
-      // fire; additional distant vents carry the swarm across the map.
-      for (let i = -4; i <= 4; i++) {
-        const z = i * 500
-        const x = fissureTrace(z)
+      const p=forming ? this.terrain.progressValue : this.riftTime()
+      for (const {x,z} of activeFissures(p,this.env.id)) {
         if (landCoverAt(this.env.id, x, z) === 80) continue
-        vents.push(new THREE.Vector3(x, height(x, z) + 18, z))
-      }
-      for (let i = -8; i <= 8; i++) {
-        if (i === 0) continue
-        const z = (i / 8) * WORLD_RADIUS * 0.9
-        const x = fissureTrace(z)
-        if (landCoverAt(this.env.id, x, z) === 80) continue
-        vents.push(new THREE.Vector3(x, height(x, z) + 18, z))
+        vents.push(new THREE.Vector3(x, this.terrain.renderedHeight(x,z)+2,z))
       }
     } else if (t.id === 'caldera') {
-      const R = Math.max(t.profile.crater * 1.15, 600)
-      for (let i = 0; i < 7; i++) {
-        const a = (i / 7) * Math.PI * 2
-        const x = Math.cos(a) * R
-        const z = Math.sin(a) * R
-        vents.push(new THREE.Vector3(x, height(x, z) + 18, z))
-      }
+      const ring = forming ? this.terrain.progressValue>=.59 && this.terrain.progressValue<.86
+        : this.phase==='erupting' && calderaEruption(this.erupT/this.erupDur).ringVents>.05
+      for (const {x,z} of calderaVentSites(t.profile.crater,ring))
+        vents.push(new THREE.Vector3(x,this.terrain.renderedHeight(x,z)+18,z))
     } else {
       const surface = forming ? height(0, 0) : Math.max(height(0, 0), this.lava.surfaceHeight)
       vents.push(new THREE.Vector3(0, surface, 0))
@@ -1025,6 +1094,7 @@ export class VolcanoScene {
     this.terrain.resetSnow()
     this.terrain.setProgress(0)
     this.forest.setProgress(0)
+    if (!freshScene && this.trackingVent) this.frameCamera()
     if (!freshScene && this.type.id === 'fissure') this.landscape.build(this.env, this.type, this.params)
     if (!freshScene && this.env.water) {
       this.water.buildMask(this.env)
@@ -1038,6 +1108,7 @@ export class VolcanoScene {
   }
 
   private resetFX() {
+    this.riftMelt.mesh.visible=false
     this.chamberReadings.reset()
     this.gaugeLeverAt = -Infinity
     this.gaugeBlastAt = -Infinity
@@ -1046,7 +1117,6 @@ export class VolcanoScene {
     this.interior.hide()
     this.preparingBlast = false
     resetVolcanoAudio()
-    this.riftFractures.clear()
     if (!this.roam) this.controls.autoRotate = this.autoOrbit
     this.blastCloud.stop()
     this.fragments.stop()
@@ -1094,7 +1164,7 @@ export class VolcanoScene {
       // OrbitControls advances autoRotate a fixed amount per update. Scale it by
       // frame duration so the formation orbit is not slowed to a crawl on a
       // heavy scene, and give the growth sequence a more readable sweep.
-      const speed = this.phase === 'forming' ? 0.82 : 0.32
+      const speed = this.type.id==='fissure' ? .10 : this.phase === 'forming' ? 0.82 : 0.32
       this.controls.autoRotateSpeed = speed * Math.min(2.6, Math.max(0.6, dt * 60))
     } else {
       this.controls.autoRotateSpeed = 0.32
@@ -1112,7 +1182,7 @@ export class VolcanoScene {
     else this.updateIdle(dt)
 
     const ground = this.terrain.renderedHeight(this.camera.position.x, this.camera.position.z)
-    if (this.roam && this.camera.position.y < ground + 1.2) {
+    if ((this.roam || this.trackingVent) && this.camera.position.y < ground + 1.2) {
       const lift = ground + 1.2 - this.camera.position.y
       this.camera.position.y += lift
       this.controls.target.y += lift
@@ -1141,16 +1211,32 @@ export class VolcanoScene {
     // The edifice grows over the whole sequence: rebuilding the full terrain
     // grid in one frame spikes the 1%/0.1% lows. Slice the vertex work across
     // frames with a small budget instead; forest and chamber stay at 18 Hz.
-    this.terrain.setProgress(p, 3)
+    // Finish every row at the same elevation. A pending slice may otherwise
+    // leave the first rows at an earlier deposit height and redirect overflow.
+    this.terrain.setProgress(p, p>=1 && this.type.id==='fissure' ? 0 : 3)
     this.terrain.stepProgress(3)
     this.formHeavyAccum += dt
     const heavy = this.formHeavyAccum >= 1 / 18 || p >= 1
     if (heavy) {
       this.formHeavyAccum = 0
       this.forest.setProgress(p)
-      this.interior.update(this.type, this.baseY, this.ventY, p, this.time, formationReservoir(this.type.id, p))
+      if (this.showChamber) this.interior.update(this.type, this.baseY, this.ventY, p, this.time, formationReservoir(this.type.id, p))
     }
     this.ventY = this.terrain.analyticProgress(0, 0)
+    if (this.trackingVent && !this.tween && this.type.id==='submarine') {
+      // Track the rising summit. Pull back as it shoals so the camera
+      // clears the new island instead of falling inside the cone.
+      const summit=this.terrain.renderedHeight(0,0)
+      const rise=summit+8-this.controls.target.y
+      this.controls.target.y+=rise
+      this.camera.position.y+=rise
+      const range=this.camera.position.distanceTo(this.controls.target)
+      const minimum=16+2400*smoothstep(-125,240,summit)
+      if (range<minimum) this.camera.position.sub(this.controls.target).setLength(minimum).add(this.controls.target)
+    }
+    if (this.type.id==='fissure') {
+      this.ruptures(previous,p,false)
+    }
     this.formation.update(p, dt, this.time, this.pointScale)
     for (const event of FORMATION_EVENTS[this.type.id]) {
       if (previous < event.start && p >= event.start &&
@@ -1169,7 +1255,6 @@ export class VolcanoScene {
       this.phase = 'armed'
       if (this.type.id === 'fissure') {
         this.landscape.build(this.env, this.type, this.params)
-        this.riftFractures.build(this.env)
       }
       if (this.env.water) {
         this.landscape.rebuildCoast(this.env)
@@ -1177,6 +1262,20 @@ export class VolcanoScene {
       }
       this.callbacks.onPhase('armed')
       window.setTimeout(() => this.terrain.ensureGrid(), 80)
+    }
+  }
+
+  private ruptures(before:number,now:number,reopening:boolean) {
+    if (now-before>.03) return // Never replay missed events after seeking.
+    const cam=this.camera.position, m=this.camera.matrixWorld.elements
+    for (const e of fieldAt(this.env.id).events) {
+      const at=reopening ? e.reopening : e.time
+      if (at<=before || at>now) continue
+      const dx=e.x-cam.x, dy=this.terrain.renderedHeight(e.x,e.z)-cam.y, dz=e.z-cam.z
+      const distance=Math.max(1,Math.hypot(dx,dy,dz))
+      const pan=(dx*m[0]+dy*m[1]+dz*m[2])/distance
+      fractureSound(distance,pan,e.strength*(reopening ? .42 : 1))
+      if (!reopening) this.formation.fractureDust(e.x,e.z)
     }
   }
 
@@ -1196,7 +1295,8 @@ export class VolcanoScene {
       // not a continuous schedule.
       steam: this.phase === 'forming' ? this.formation.activity : this.derived.steam,
       ash: this.derived.ashFactor,
-      lava: this.phase === 'forming' && this.jet.active ? this.terrain.progressValue * 0.3 : activity.lava,
+      lava: this.phase==='forming' && this.type.id==='fissure' ? this.formation.chamberActivity.heat
+        : this.phase === 'forming' && this.jet.active ? this.terrain.progressValue * 0.3 : activity.lava,
       lahar: activity.lahar, waterContact: activity.steam, distance,
       pan: (dx * m[0] + dy * m[1] + dz * m[2]) / distance,
     }
@@ -1219,7 +1319,8 @@ export class VolcanoScene {
     this.erupT += dt
     // On slower machines keep rendering the approach rather than forcing an
     // unfinished preparation through synchronously on the explosion frame.
-    if (!this.blastFired && this.preparingBlast && !this.fragments.ready) {
+    if (!this.blastFired && ((this.preparingBlast && !this.fragments.ready) ||
+      (this.type?.id==='fissure' && this.lava.preparing))) {
       this.erupT = Math.min(this.erupT, -0.001)
     }
     if (this.erupT >= 0 && !this.blastFired) {
@@ -1228,7 +1329,9 @@ export class VolcanoScene {
       this.openBlast()
     }
     if (!this.scarFinished) {
-      const progress = smoothstep(0, 1.4, Math.max(0, this.erupT))
+      const progress = this.type?.id === 'caldera'
+        ? calderaEruption(this.erupT/this.erupDur).collapse
+        : smoothstep(0, 1.4, Math.max(0, this.erupT))
       const done = progress >= 1
       this.terrain.setBlastDamage(this.scarStart + (this.scarTarget - this.scarStart) * progress, done)
       this.ventY = this.terrain.analytic(0, 0)
@@ -1239,6 +1342,19 @@ export class VolcanoScene {
       }
     }
     const t = clamp(this.erupT / this.erupDur, 0, 1)
+    if (this.type?.id==='fissure' && this.blastFired) {
+      const now=eruptionRiftTime(t)
+      this.ruptures(eruptionRiftTime((this.erupT-dt)/this.erupDur),now,true)
+    }
+    if (this.type?.id === 'caldera' && this.blastFired && !this.calderaCurrentsStarted &&
+      calderaEruption(t).currents>.1) {
+      this.calderaCurrentsStarted=true
+      const sources = [.25,1.35,2.7,3.9,5.15].map(angle=>{
+        const {x,z}=calderaBoundaryPoint(this.type.profile.crater,angle,1.3)
+        return new THREE.Vector3(x,this.terrain.renderedHeight(x,z)+30,z)
+      })
+      this.pyro.start(this.ventY,this.derived.intensity,sources,1.6)
+    }
     const env = smoothstep(0, 0.1, t) * (1 - smoothstep(0.72, 1.0, t))
     this.intensity = env
     this.callbacks.onProgress(t)
@@ -1250,7 +1366,7 @@ export class VolcanoScene {
     this.terrain.setAsh(clamp(0.92 * ash * smoothstep(0.18, 0.55, t), 0, 0.95))
     this.terrain.setHeat(0.35 * env)
 
-    this.lava.setReveal(clamp((t - 0.06) / 0.62, 0, 1))
+    this.lava.setReveal(clamp(this.type?.id==='fissure' ? (t-.035)/.88 : (t - 0.06) / 0.62, 0, 1))
     this.lava.setHeat(this.lavaHeat * (1 - smoothstep(0.82, 1.0, t) * 0.25))
 
     this.ash.update(
@@ -1273,7 +1389,7 @@ export class VolcanoScene {
       if (!this.roam) this.controls.autoRotate = this.autoOrbit
       if (!this.roam) this.frameCamera(false)
       this.callbacks.onPhase('aftermath')
-      this.callbacks.onEruptionEnd()
+      this.callbacks.onEruptionEnd(this.type.id==='fissure' ? this.lava.longestFlowKm : undefined)
     }
   }
 
@@ -1296,12 +1412,34 @@ export class VolcanoScene {
   private plumeSunView = new THREE.Vector3(0.4, 0.7, 0.6)
   private plumeVentKey = ''
 
+  private riftTime() {
+    return this.phase==='erupting' ? eruptionRiftTime(clamp(this.erupT/this.erupDur,0,1))
+      : this.phase==='forming' ? this.terrain.progressValue : .68
+  }
+
   private updateFX(dt: number) {
-    const ventStage = this.type.id === 'fissure' && this.phase === 'forming'
-      ? Math.floor(this.terrain.progressValue * 4) : 0
-    const ventKey = `${this.type.id}:${this.env.id}:${this.formed}:${ventStage}`
-    if (ventKey !== this.plumeVentKey) {
-      this.plume.setVents(this.type.id === 'fissure' ? this.eruptionVents(!this.formed) : [], this.ventY + 30)
+    const ventKey = `${this.type.id}:${this.env.id}:${this.formed}`
+    if (ventKey !== this.plumeVentKey || this.type.id === 'caldera' || this.type.id==='fissure') {
+      const distributed = this.type.id === 'fissure' || this.type.id === 'caldera'
+      let vents=distributed ? this.eruptionVents(!this.formed) : []
+      if (this.type.id==='fissure') {
+        const erupting=this.phase==='erupting' && this.blastFired
+        if (erupting || this.phase==='forming') this.riftMelt.update(this.riftTime(),this.time,this.env.id)
+        else this.riftMelt.mesh.visible=false
+        this.terrain.setRiftTime(erupting ? this.riftTime() : -1)
+        if (erupting) {
+          this.jet.setVents(vents)
+          this.jet.setRateMultiplier(vents.length ? (.28+.72*smoothstep(1,14,vents.length))*
+            (1-smoothstep(.75,.98,this.erupT/this.erupDur)) : 0)
+        }
+        // Keep gas parcels assigned to the same segment as its jets wane.
+        vents=fieldAt(this.env.id).gas.map(({x,z})=>{
+          return new THREE.Vector3(x,this.terrain.renderedHeight(x,z)+5,z)
+        })
+      }
+      this.plume.setVents(vents, this.ventY + 30,
+        this.type.id==='caldera' ? this.type.profile.crater*.65 : 0,
+        this.type.id==='fissure' ? this.riftTime() : undefined)
       this.plumeVentKey = ventKey
     }
     this.plumeSunView.copy(this.skyRig.sunDir).transformDirection(this.camera.matrixWorldInverse)
@@ -1322,6 +1460,10 @@ export class VolcanoScene {
       const rise = smoothstep(0, 0.4, clamp(this.erupT / this.erupDur, 0, 1))
       height = 400 + Math.min(d.columnKm * 1000, 13000) * rise
       pIntensity = 0.35 + this.intensity * 0.85
+      if (this.type.id === 'caldera' && !this.blastFired) {
+        height=350
+        pIntensity=.04
+      }
     } else if (this.phase === 'aftermath') {
       height = 1400
       pIntensity = 0.22
@@ -1332,6 +1474,13 @@ export class VolcanoScene {
       pIntensity = 0.14
     }
 
+    if (this.type.id==='fissure' && d.style==='Hawaiian') {
+      // Wind-blown volcanic gas, with much less ash than a central column.
+      height = this.phase==='erupting' ? Math.min(1150,height) : 480
+      steam=.86
+      plumeDark=.08
+      pIntensity*=this.phase==='erupting' ? .19 : this.phase==='forming' ? .55 : .23
+    }
     this.plume.setIntensity(pIntensity)
     const style = this.derived.style
     const widthScale =
@@ -1369,7 +1518,7 @@ export class VolcanoScene {
     this.landscape.update(this.time)
     this.blastCloud.update(dt, this.pointScale)
     this.fragments.update(dt)
-    this.forest.update(this.camera)
+    this.forest.update(this.camera,this.pointScale)
     if (this.groundDetail.update(dt, this.camera, this.quality !== 'balanced')) {
       this.renderer.shadowMap.needsUpdate = true
     }
@@ -1449,7 +1598,7 @@ export class VolcanoScene {
     }
 
     const au = this.post.atmosphere.uniforms
-    au.uDay.value = daylight
+    au.uDiveDepth.value=this.env.water ? Math.max(0,this.env.seaLevel-this.camera.position.y) : 0
     au.uLayer.value = this.env.platform + 700
     au.uWeather.value = this.weather.kind === 'storm' ? 2 : this.weather.kind === 'snow' ? 1 : 0
     au.uCloudBase.value = this.env.platform + (this.weather.kind === 'snow' ? 3400 : 4200)
@@ -1462,7 +1611,6 @@ export class VolcanoScene {
     au.uSunColor.value.copy(this.skyRig.sun.color)
     au.uSunDirection.value.copy(this.skyRig.sunDir)
     au.uSunPower.value = this.skyRig.sun.intensity / 3.6
-    au.uSunView.value.copy(this.skyRig.sunDir).transformDirection(this.camera.matrixWorldInverse)
     au.uShadowMatrix.value.copy(this.skyRig.sun.shadow.matrix)
     au.tSunShadow.value = this.skyRig.sun.shadow.map?.depthTexture ?? null
     au.uShadowReady.value = au.tSunShadow.value && this.skyRig.sun.castShadow ? 1 : 0
@@ -1518,6 +1666,7 @@ export class VolcanoScene {
   private updateSun() {
     const ground = this.terrain.renderedHeight(this.camera.position.x, this.camera.position.z)
     this.skyRig.setShadowFocus(this.camera, ground, this.env.platform + 400)
+    this.terrain.light.update(this.renderer,this.terrain.mesh,this.skyRig.sunDir,this.time)
   }
 
   private updateShadowMap() {
@@ -1640,15 +1789,18 @@ export class VolcanoScene {
     this.renderer.setAnimationLoop(null)
     this.resizeObserver.disconnect()
     this.canvas.removeEventListener('pointerdown', this.cancelTween)
+    this.canvas.removeEventListener('pointerdown', this.beginLook, true)
+    this.canvas.removeEventListener('pointermove', this.dragLook)
+    this.canvas.removeEventListener('lostpointercapture', this.endLook)
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('blur', this.onBlur)
     window.clearTimeout(this.surfaceTimer)
     this.terrain.dispose()
+    this.riftMelt.dispose()
     this.landscape.dispose()
     this.forest.dispose()
     this.formation.dispose()
-    this.riftFractures.dispose()
     this.water.dispose()
     this.plume.dispose()
     this.blastCloud.dispose()

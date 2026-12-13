@@ -11,7 +11,7 @@ export function formationJetShape(
   const distance = process === 'lava'
     ? crater * (core ? .015 + random() * .09 : .12 + random() * .13)
     : radius * (core ? .012 + random() * .065 : .10 + random() * .14)
-  const peak = process === 'lava' ? (kind === 'fissure' ? 140 : 95) * (.75 + random() * .65)
+  const peak = process === 'lava' ? (kind === 'fissure' ? 76 : 95) * (.75 + random() * .65)
     : Math.max(110, Math.min(520, height * .16)) * (.75 + random() * .5)
   const size = 2.5 + random() ** 2 * 7
   return { distance, peak, size }
@@ -19,7 +19,7 @@ export function formationJetShape(
 
 export function formationClastRate(process: FormationProcess, kind: VolcanoKind) {
   if (process === 'lava') return 220
-  if (process === 'tephra') return kind === 'cinder' ? 280 : 200
+  if (process === 'tephra') return kind === 'caldera' ? 36 : kind === 'cinder' ? 280 : 200
   return process === 'steam-blast' ? 110 : 35
 }
 

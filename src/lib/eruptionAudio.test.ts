@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { EruptionAudioEngine, eruptionModulation, eruptionNoise, eruptionPressure } from './eruptionAudio'
 import type { VolcanoSoundState } from './volcanoSound'
+import { ruptureEnd } from '../sim/fissure'
+import { FORMATION_SECONDS } from '../sim/timing'
 
 class Param {
   value = 0
@@ -51,6 +53,68 @@ const state: VolcanoSoundState = {
 }
 
 describe('layered eruption synthesis', () => {
+  it('sustains the earthquake through the last settling branch, then fades it',()=>{
+    const {context}=audioContext()
+    const engine=new EruptionAudioEngine(context as unknown as BaseAudioContext,new Node() as unknown as AudioNode)
+    const recording=context.createBuffer(1,8000,4000) as AudioBuffer
+    engine.setRecordings({rumble:recording,rockfalls:recording,fountains:recording})
+    const beds=engine as unknown as {recordedRumble:{gain:Node};beds:Map<string,{gain:Node}>}
+    const levelAt=(progress:number)=>{
+      context.currentTime=progress*FORMATION_SECONDS
+      engine.update({...state,kind:'fissure',style:'Hawaiian',phase:'forming',time:context.currentTime,progress})
+      return beds.recordedRumble.gain.gain.value
+    }
+    expect(levelAt(0)).toBe(0)
+    expect(levelAt(.22)).toBeGreaterThan(.5)
+    expect(levelAt(ruptureEnd)).toBeGreaterThan(.5)
+    expect(beds.beds.get('rumble')!.gain.gain.value).toBeGreaterThan(.1)
+    expect(levelAt(ruptureEnd+.08)).toBe(0)
+    engine.dispose()
+  })
+  it('uses field recordings for rock failure and only opens the fountain bed after rupture',()=>{
+    const {context,sources}=audioContext()
+    const engine=new EruptionAudioEngine(context as unknown as BaseAudioContext,new Node() as unknown as AudioNode)
+    const rockfalls=context.createBuffer(1,8000,4000) as AudioBuffer
+    const fountains=context.createBuffer(1,8000,4000) as AudioBuffer
+    const fracture=context.createBuffer(1,1600,4000) as AudioBuffer
+    engine.setRecordings({rockfalls,fountains,fracture})
+    const forming={...state,kind:'fissure',style:'Hawaiian',phase:'forming',progress:.08} as const
+    engine.update({...forming,progress:.005})
+    const impacts=()=>sources.filter(s=>s.buffer===fracture)
+    expect(impacts()).toHaveLength(0)
+    context.currentTime=.2
+    engine.update({...forming,progress:.015})
+    const opening=impacts()
+    expect(opening.length).toBeGreaterThan(1)
+    expect(opening[0].startTime).toBeGreaterThan(context.currentTime)
+    expect(opening.at(-1)!.startTime-opening[0].startTime).toBeGreaterThan(1)
+    context.currentTime=.6
+    engine.update(forming)
+    expect(impacts()).toHaveLength(opening.length)
+    const beds=engine as unknown as {rockfalls:{gain:Node};fountains:{gain:Node}}
+    expect(beds.rockfalls.gain.gain.value).toBeGreaterThan(0)
+    expect(beds.fountains.gain.gain.value).toBe(0)
+    engine.fracture(1200,.3,.9)
+    expect(sources.at(-1)?.buffer).toBe(fracture)
+    context.currentTime=1
+    engine.update({...forming,progress:.35})
+    expect(beds.fountains.gain.gain.value).toBeGreaterThan(0)
+    engine.dispose()
+    expect(sources.every(source=>source.stopped)).toBe(true)
+  })
+  it('pans rupture impacts and schedules falling rubble after the crack',()=>{
+    const {context,sources,nodes}=audioContext()
+    const engine=new EruptionAudioEngine(context as unknown as BaseAudioContext,new Node() as unknown as AudioNode)
+    const first=sources.length
+    engine.fracture(1200,-.7,.9)
+    const burst=sources.slice(first)
+    expect(nodes.some(node=>node.pan.value===-.7)).toBe(true)
+    expect(burst[0].startTime).toBe(context.currentTime)
+    expect(burst.at(-1)!.startTime).toBeGreaterThan(context.currentTime+.3)
+    engine.reset()
+    expect(burst.every(source=>source.stopped)).toBe(true)
+    engine.dispose()
+  })
   it('gives the shield a held three-layer gas breakout rather than a barely audible click', () => {
     const { context, sources, nodes } = audioContext()
     const engine = new EruptionAudioEngine(context as unknown as BaseAudioContext, new Node() as unknown as AudioNode)

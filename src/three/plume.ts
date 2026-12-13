@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { fissureGas } from '../sim/fissure'
 import type { AssetLibrary } from './textures'
 import { clamp, mulberry32, smoothstep } from '../lib/noise'
 import { makeSmokeNoise, smokeVolumeFragment, smokeVolumeVertex } from './smokeVolume'
@@ -21,6 +22,8 @@ export class Plume {
   private readonly order: number[]
   private readonly depths: Float32Array
   private vents: THREE.Vector3[] = []
+  private ventMergeHeight = 0
+  private riftTime?: number
   private activeCount: number
   intensity = 0
   /** Column height held for the current emission session. A plume must never
@@ -83,8 +86,10 @@ export class Plume {
     this.points.visible = this.intensity > 0
   }
 
-  setVents(vents: readonly THREE.Vector3[], baseY: number) {
+  setVents(vents: readonly THREE.Vector3[], baseY: number, mergeHeight = 0, riftTime?:number) {
+    this.riftTime=riftTime
     this.vents = vents.map(vent => new THREE.Vector3(vent.x, vent.y - baseY, vent.z))
+    this.ventMergeHeight = mergeHeight
   }
 
   debug() {
@@ -124,7 +129,9 @@ export class Plume {
       const c = this.seeds[i * 4 + 2], d = this.seeds[i * 4 + 3]
       const age = (time * (0.025 + d * 0.014) + a) % 1
       const cap = smoothstep(0.66, 0.96, age)
-      const rise = height * (0.92 * age ** 0.82 + 0.08 * age)
+      const gas=this.riftTime!==undefined ? fissureGas[i%fissureGas.length] : undefined
+      const buoyancy=gas ? (.32+.68*gas.strength)*(gas.principal ? 1 : .36+.26*b) : 1
+      const rise = height * buoyancy * (0.92 * age ** 0.82 + 0.08 * age)
       const angle = b * Math.PI * 2 + time * 0.035 + age * 2.0
       const vortex = Math.sin(age * 18 - time * 0.19)
       const columnEnvelope = (height * 0.008 + spread * age ** 0.85 * 0.30 +
@@ -135,18 +142,28 @@ export class Plume {
       const mouthEnvelope = mouthRadius > 0
         ? mouthRadius * (1 - smoothstep(mouthRadius * 2, mouthRadius * 6, rise))
         : 0
-      const envelope = Math.max(columnEnvelope, mouthEnvelope)
+      const basalEnvelope = this.ventMergeHeight>0
+        ? this.ventMergeHeight*.10*(1-smoothstep(.02,.20,age)) : 0
+      const envelope = Math.max(columnEnvelope, mouthEnvelope, basalEnvelope)
       // Fill the column, not a ring around an empty core. Correlated rolling
       // vortices carry groups of parcels outward into entraining lobes.
       const radius = Math.sqrt(c) * envelope *
         (1 + 0.21 * Math.sin(angle * 3 + age * 19 - time * 0.13))
-      const shear = age ** 2.2 * (wind / 60) * height * 0.085
-      const vent = this.vents[i % Math.max(1, this.vents.length)]
-      const x = (vent?.x ?? 0) + Math.cos(angle) * radius +
+      const shear = gas ? age**1.4*(wind/60)*height*(.85+.55*d) : age ** 2.2 * (wind / 60) * height * 0.085
+      // Silicic ring vents are subordinate low ash sources beneath a primary
+      // column, not equal-height smokestacks bent into an artificial arch.
+      const secondary = this.ventMergeHeight>0 && this.vents.length>1 && i%4===0
+      const sector = secondary ? 1+Math.floor(i/4)%(this.vents.length-1) : 0
+      const vent = this.ventMergeHeight>0
+        ? this.vents[sector]
+        : this.vents[i % Math.max(1, this.vents.length)]
+      const ventWeight = this.ventMergeHeight>0 && !secondary
+        ? 1-smoothstep(this.ventMergeHeight*.5,this.ventMergeHeight*2,rise) : 1
+      const x = (vent?.x ?? 0)*ventWeight + Math.cos(angle) * radius +
         Math.sin(age * 13 - time * 0.16) * envelope * 0.22 + windDir.x * shear
-      const y = ventY + (vent?.y ?? 0) + rise + vortex * envelope * 0.18 +
+      const y = ventY + (vent?.y ?? 0)*ventWeight + rise + vortex * envelope * 0.18 +
         cap * height * (0.035 + (c - 0.5) * 0.08)
-      const z = (vent?.z ?? 0) + Math.sin(angle) * radius +
+      const z = (vent?.z ?? 0)*ventWeight + Math.sin(angle) * radius +
         Math.cos(age * 11 - time * 0.13) * envelope * 0.20 + windDir.y * shear
       this.centres.set([x, y, z], i * 3)
       this.ages[i] = age
@@ -154,7 +171,13 @@ export class Plume {
         (0.72 + age * 1.7) * (0.35 + smoothstep(0.01, 0.12, age) * 0.65)
       this.densities[i] = this.intensity * (0.68 + d * 0.50) *
         smoothstep(0, 0.045, age) * (1 - smoothstep(0.88, 1, age)) *
-        smoothstep(0, 0.12, this.intensity) * (0.6 + smoothstep(0, 0.12, age) * 0.4)
+        smoothstep(0, 0.12, this.intensity) * (0.6 + smoothstep(0, 0.12, age) * 0.4) *
+        (secondary ? (sector===1 ? .83 : sector===2 ? .38 : .59)*(1-smoothstep(.10,.28,age)) : 1)
+      if (gas && this.riftTime!==undefined) {
+        const emitted=this.riftTime-age*.15
+        this.densities[i]*=gas.strength*(gas.principal ? 2.4 : .75)*smoothstep(gas.start-.02,gas.start+.02,emitted)*
+          (1-smoothstep(gas.end,gas.end+.07,emitted))
+      }
       this.rotations[i] = b * Math.PI * 2 + vortex * 0.35 + time * (d - 0.5) * 0.05
       this.depths[i] = view ? view[2] * x + view[6] * y + view[10] * z + view[14] : -y
     }

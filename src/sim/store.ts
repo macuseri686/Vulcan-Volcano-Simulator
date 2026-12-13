@@ -33,6 +33,7 @@ export interface Telemetry {
 }
 
 export interface FieldReport {
+  runoutKm?: number
   date: string
   typeName: string
   envName: string
@@ -51,6 +52,8 @@ export interface SceneBridge {
   setQuality(q: Quality): void
   setAdaptiveResolution(enabled: boolean): void
   setAutoOrbit(on: boolean): void
+  setShowChamber(on: boolean): void
+  setDive(on: boolean): void
   setRoam(on: boolean): void
   form(): void
   erupt(): void
@@ -84,6 +87,8 @@ export const state = reactive({
   fogDensity: 1,
   fogColor: '#b3c3d0',
   autoOrbit: true,
+  showChamber: true,
+  dive: true,
   roam: false,
   sound: true,
   quality: 'cinematic' as Quality,
@@ -139,10 +144,11 @@ export const actions = {
     // Each specimen is normally surveyed on its characteristic ground — a
     // shield on the ocean, a fissure swarm in a rift, a maar on a plateau.
     // The site dial can still be moved afterwards.
-    const site = ENV_BY_ID[t.site]
-    const moved = !!site && state.envId !== t.site
+    const keepSite = state.envId==='fault' || (state.envId==='ocean' && kind==='fissure')
+    const site = ENV_BY_ID[keepSite ? state.envId : t.site]
+    const moved = !!site && state.envId !== site.id
     if (moved) {
-      state.envId = t.site
+      state.envId = site.id
       state.hour = site.hour
       recompute()
       bridge?.setHour(site.hour)
@@ -221,6 +227,16 @@ export const actions = {
     bridge?.setAutoOrbit(on)
   },
 
+  setShowChamber(on: boolean) {
+    state.showChamber = on
+    bridge?.setShowChamber(on)
+  },
+
+  setDive(on: boolean) {
+    state.dive = on
+    bridge?.setDive(on)
+  },
+
   setRoam(on: boolean) {
     state.roam = on
     if (on) state.autoOrbit = false
@@ -255,10 +271,11 @@ export const actions = {
     Object.assign(state.telemetry, t)
   },
 
-  finishEruption() {
+  finishEruption(runoutKm?:number) {
     state.phase = 'aftermath'
     const d = state.derived
     state.report = {
+      runoutKm,
       date: new Date().toLocaleString('en-GB', { hour12: false }),
       typeName: typeNow().name,
       envName: envNow().name,

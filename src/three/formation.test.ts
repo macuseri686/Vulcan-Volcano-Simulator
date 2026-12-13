@@ -34,6 +34,17 @@ describe('formation processes', () => {
 })
 
 describe('formation renderer', () => {
+  it('uses the live terrain for caldera collapse without floating roof wedges or lava sheets', () => {
+    const terrain={
+      resetDeposits: vi.fn(), renderedHeight: ()=>1000, progressValue:.7,
+    }
+    const system=new FormationSystem(terrain as unknown as Terrain)
+    system.start(TYPE_BY_ID.caldera, {water:false,seaLevel:0} as never)
+    for(const p of [.58,.62,.7,.82,.9]) system.update(p,.05,p*40,1200)
+    expect(system.group.children.filter(o=>o instanceof THREE.Mesh && !(o instanceof THREE.InstancedMesh))).toHaveLength(0)
+    system.finish()
+    system.dispose()
+  })
   it('uses a finite flat normal and clips pools only after derivative-based shading', () => {
     const texture = new THREE.DataTexture()
     const system = Object.assign(Object.create(FormationSystem.prototype), {
@@ -214,7 +225,7 @@ describe('formation renderer', () => {
   })
 
   it('uses many shallow early batches before allowing longer late runs', () => {
-    for (const kind of ['strato', 'shield', 'fissure', 'caldera'] as const) {
+    for (const kind of ['strato', 'shield', 'fissure'] as const) {
       const episodes = lavaEpisodes(kind)
       const sources = FORMATION_EVENTS[kind].filter(e => e.process === 'lava')
       expect(episodes.length).toBeGreaterThanOrEqual(sources.length + 3)
@@ -222,7 +233,7 @@ describe('formation renderer', () => {
       expect(episodes.filter(e => e.pooling).length).toBeGreaterThan(episodes.filter(e => !e.pooling).length)
       expect(episodes.every(e => e.end <= 1 && e.end > e.start)).toBe(true)
     }
-    for (const kind of ['cinder', 'maar', 'submarine', 'dome'] as const) expect(lavaEpisodes(kind)).toEqual([])
+    for (const kind of ['cinder', 'maar', 'submarine', 'dome', 'caldera'] as const) expect(lavaEpisodes(kind)).toEqual([])
     expect(lavaEpisodes('strato').some(e => !e.pooling && e.start > .5)).toBe(true)
   })
 

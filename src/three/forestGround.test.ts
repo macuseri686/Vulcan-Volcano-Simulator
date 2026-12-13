@@ -4,8 +4,41 @@ import { Terrain } from './terrain'
 import { forestCanGrow } from './forestGround'
 import { TERRAIN_RINGS, TERRAIN_SEGMENTS, terrainRingRadius } from './terrainLayout'
 import { LavaRockFootprint } from './lavaRockFootprint'
+import { TYPE_BY_ID } from '../sim/data'
+import { calderaBoundaryPoint } from '../sim/calderaSequence'
 
 describe('forest roots on the rendered surface', () => {
+  it('removes caldera floor trees even where collapse returns ground to its original elevation', () => {
+    const points=[calderaBoundaryPoint(2500,.5,.7),calderaBoundaryPoint(2500,2,1.08),
+      calderaBoundaryPoint(2500,.5,1.8)]
+    const geometry=new THREE.BufferGeometry()
+    const source=new Float32Array([.3,0,0,.7,.3,0,0,.7,.3,0,0,.7])
+    geometry.setAttribute('aSplat',new THREE.Float32BufferAttribute(source.slice(),4))
+    geometry.setAttribute('aExtra',new THREE.Float32BufferAttribute(new Float32Array(6),2))
+    geometry.setAttribute('aShelter',new THREE.Float32BufferAttribute(new Float32Array(3),1))
+    const data=new Float32Array(12)
+    const terrain=Object.assign(Object.create(Terrain.prototype),{
+      type:TYPE_BY_ID.caldera,geometry,uniforms:{},snowProgress:1,
+      splat0:source,splat1:new Float32Array([.4,.6,0,0,.4,.6,0,0,.4,.6,0,0]),extra0:new Float32Array(6),extra1:new Float32Array(6),
+      shelter0:new Float32Array(3),shelter1:new Float32Array(3),rockDistance:new Float32Array(3).fill(2),
+      rockBoundary:new Float32Array(3).fill(1),rockRefuge:new Float32Array(3),volY:new Float32Array(3),
+      positions:new Float32Array(9),baseY:new Float32Array(3),skirt:new Float32Array(3),
+      xs:Float32Array.from(points,p=>p.x),zs:Float32Array.from(points,p=>p.z),
+      forestSurfaceData:data,lavaRock:new Uint8Array(3),
+    })
+    for(const progress of [.4,.7,1]) {
+      terrain.splatRange(0,3,progress)
+      expect(forestCanGrow(data[1],data[2])).toBe(progress<.59)
+      expect(forestCanGrow(data[5],data[6])).toBe(progress<.59)
+      expect(forestCanGrow(data[9],data[10])).toBe(true)
+      if(progress===1) {
+        // Zero net uplift must not leave a bare stripe through the ash.
+        expect(geometry.attributes.aSplat.getY(1)).toBeCloseTo(.6)
+        expect(geometry.attributes.aSplat.getY(2)).toBe(0)
+      }
+    }
+    geometry.dispose()
+  })
   it('uses the same sloping triangles for root heights and local habitat, including the seam', () => {
     const count = (TERRAIN_RINGS + 1) * TERRAIN_SEGMENTS
     const xs = new Float32Array(count), zs = new Float32Array(count)

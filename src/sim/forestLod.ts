@@ -1,6 +1,8 @@
-/** Use the baked stand representation beyond the detailed-tree range. */
-export function useFarForest(distanceSquared: number) {
-  return distanceSquared > 6000 * 6000
+/** Reject cliff edges even when opposite slopes cancel in the mean normal. */
+export function treeFooting(y:number, east:number, west:number, north:number, south:number, rift:boolean) {
+  const rise=16*(rift ? .44 : .68)
+  if (Math.max(Math.abs(east-y),Math.abs(west-y),Math.abs(north-y),Math.abs(south-y))>rise) return false
+  return 32/Math.hypot(west-east,32,north-south)>=(rift ? .92 : .84)
 }
 
 /**

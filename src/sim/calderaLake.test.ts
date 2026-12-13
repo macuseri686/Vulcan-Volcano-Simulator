@@ -22,13 +22,11 @@ describe('floor-level caldera pond', () => {
     expect(planCalderaLake((x, z) => 1000 + x * 0.1 + z * 0.05, 2500)).toBeNull()
   })
 
-  it('keeps the default caldera floor exposed rather than filling to the rim', () => {
+  it('does not force a circular lava lake onto the irregular default floor', () => {
     const type = TYPE_BY_ID.caldera, params = typeDefaults(type.id)
     const height = (x: number, z: number) => 1000 + volcanoHeight(type, params, x, z)
     const lip = Math.min(...findRimOutlets(height, type.profile.crater).map(o => o.elevation))
-    const pond = planCalderaLake(height, type.profile.crater, lip)!
-    expect(pond).not.toBeNull()
-    expect(pond.level).toBeLessThan(lip - 60)
-    expect(pond.radius).toBeLessThan(type.profile.crater * 0.35)
+    const pond = planCalderaLake(height, type.profile.crater, lip)
+    expect(pond).toBeNull()
   })
 })

@@ -5,8 +5,9 @@ import { fbm2, GLSL_NOISE, mulberry32 } from '../lib/noise'
 import type { Terrain } from './terrain'
 import type { AssetLibrary } from './textures'
 import { fissureTrace } from '../sim/terrainMath'
-import { hasLandCover, landCoverAt } from '../sim/landcover'
+import { getLandCoverTile, hasLandCover, landCoverAt } from '../sim/landcover'
 import { clipWetTriangle } from '../sim/shoreline'
+import { demHeightClamped } from '../sim/dem'
 import { COAST_BAND, COAST_RADIUS } from '../sim/coastalSurface'
 
 type BankGeometry = { positions: number[]; uvs: number[]; colors: number[]; indices: number[] }
@@ -33,7 +34,7 @@ export class Landscape {
     this.waterNormal.repeat.set(0.005, 0.005)
     this.waterNormal.needsUpdate = true
     this.streamMaterial = new THREE.MeshStandardMaterial({
-      color: 0x3e6c73, roughness: 0.3, metalness: 0.16, side: THREE.DoubleSide,
+      color: 0x344f4c, roughness: 0.26, metalness: 0, side: THREE.DoubleSide,
       normalMap: this.waterNormal, normalScale: new THREE.Vector2(0.08, 0.08),
       envMapIntensity: 1.1,
     })
@@ -43,26 +44,28 @@ export class Landscape {
         .replace('#include <common>', `#include <common>
           uniform float uWaterTime;
           attribute float aWave;
-          varying float vWaterCrest;`)
+          varying vec3 vLake;`)
         .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
           float normalPhaseA = dot(position.xz, vec2(0.025, 0.013)) + uWaterTime * 0.7;
           float normalPhaseB = dot(position.xz, vec2(-0.011, 0.038)) + uWaterTime * 0.95;
           float lakeWaveSin = sin(normalPhaseA);
-          float lakeCrestDerivative = 3.6 * pow(max(0.0, lakeWaveSin), 2.0) * cos(normalPhaseA);
+          float lakeCrestDerivative = .36 * pow(max(0.0, lakeWaveSin), 2.0) * cos(normalPhaseA);
           vec2 lakeGradient = (1.15 * cos(normalPhaseA) + lakeCrestDerivative) * vec2(0.025, 0.013)
             + 0.55 * cos(normalPhaseB) * vec2(-0.011, 0.038);
-          objectNormal = normalize(vec3(-lakeGradient.x * aWave, 1.0, -lakeGradient.y * aWave));`)
+          objectNormal = normalize(vec3(-lakeGradient.x * aWave*.15, 1.0, -lakeGradient.y * aWave*.15));`)
         .replace('#include <begin_vertex>', `#include <begin_vertex>
           float waveA = dot(position.xz, vec2(0.025, 0.013)) + uWaterTime * 0.7;
           float waveB = dot(position.xz, vec2(-0.011, 0.038)) + uWaterTime * 0.95;
           float peak = pow(max(0.0, sin(waveA)), 3.0);
-          transformed.y += (sin(waveA) * 1.15 + sin(waveB) * 0.55 + peak * 1.2) * aWave;
-          vWaterCrest = peak * aWave;`)
+          transformed.y += (sin(waveA) * 1.15 + sin(waveB) * 0.55 + peak * .12) * aWave*.15;
+          vLake = vec3(position.xz,aWave);`)
       shader.fragmentShader = shader.fragmentShader
-        .replace('#include <common>', `#include <common>\nvarying float vWaterCrest;\n${GLSL_NOISE}`)
+        .replace('#include <common>', `#include <common>\nvarying vec3 vLake;\n${GLSL_NOISE}`)
         .replace('#include <color_fragment>', `#include <color_fragment>
-          float smallCrest = smoothstep(0.68, 0.95, vWaterCrest);
-          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.64, 0.75, 0.73), smallCrest * 0.22);`)
+          float silt = vfbm(vLake.xy*.0017+13.5);
+          float shoal=1.-smoothstep(.0,.85,vLake.z+(silt-.5)*.39);
+          diffuseColor.rgb *= .72+silt*.54;
+          diffuseColor.rgb = mix(diffuseColor.rgb,vec3(.119,.131,.082),shoal*.68);`)
         .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
           #ifdef USE_NORMALMAP_TANGENTSPACE
             vec2 rippleUv = vNormalMapUv;
@@ -75,7 +78,7 @@ export class Landscape {
             vec3 c = texture2D(normalMap, rotation * q * 1.47 + 0.71).xyz * 2.0 - 1.0;
             float blend = vnoise(rippleUv * 0.12 + 9.0);
             vec3 rippleN = normalize(a * (0.38 + blend * 0.2) + b * (0.42 - blend * 0.2) + c * 0.2);
-            rippleN.xy *= normalScale;
+            rippleN.xy *= normalScale*(.27+.73*vLake.z);
             normal = normalize(tbn * rippleN);
           #endif`)
     }
@@ -132,7 +135,8 @@ export class Landscape {
     this.isFissure = type.id === 'fissure'
     const rnd = mulberry32(7801 + env.id.length * 193)
     const observed = hasLandCover(env.id)
-    if (env.veg > 0.12) this.buildStreams(env, rnd)
+    // The Naivasha gorge has seasonal dry washes, not perennial blue streams.
+    if (env.veg > 0.12 && env.id!=='rift') this.buildStreams(env, rnd)
     if (observed) this.buildObservedWater(env)
     if (env.water) this.rebuildCoast(env)
   }
@@ -250,14 +254,14 @@ export class Landscape {
   }
 
   private buildObservedWater(env: EnvironmentDef) {
-    const n = 512
-    const span = 40000
+    const tile=getLandCoverTile(env.id)!
+    const span = tile.span
+    const n = tile.width
     const step = span / n
     const positions: number[] = []
     const indices: number[] = []
     const uvs: number[] = []
     const waveWeights: number[] = []
-    const banks = this.newBank()
     // Cache the observed mask and smooth it before contouring; no square water
     // cells are drawn, and neighbouring cells share the same scalar values.
     const width = n + 3
@@ -272,11 +276,11 @@ export class Landscape {
       let sum = 0
       for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++)
         sum += raw[(row + dz + 1) * width + col + dx + 1]
-      values[row * (n + 1) + col] = sum / 9
+      const edge=sum>0 && sum<9 ? (fbm2(col*.41,row*.41,3)-.5)*.33 : 0
+      values[row * (n + 1) + col] = sum / 9 + edge
     }
-    // Start from a shared level within each connected body. The final surface
-    // is lifted locally where coarse terrain would otherwise cut through it.
-    // This is an approximation until the underlying DEM is lake-flattened.
+    // A single equipotential surface per lake. Let raised islands and
+    // headlands intersect the water instead of bending it up hillsides.
     const side = n + 1
     const labels = new Int32Array(side * side)
     const queue = new Int32Array(side * side)
@@ -297,7 +301,7 @@ export class Landscape {
         if ((head - 1) % 8 === 0) {
           const x = (col / n - 0.5) * span
           const z = (row / n - 0.5) * span
-          elevations.push(this.terrain.renderedHeight(x, z))
+          elevations.push(demHeightClamped(env.id,x,z) ?? this.terrain.renderedHeight(x, z))
         }
         for (const [dx, dz] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
           const cx = col + dx, cz = row + dz
@@ -311,13 +315,21 @@ export class Landscape {
       }
       elevations.sort((a, b) => a - b)
       const median = elevations[Math.floor(elevations.length / 2)]
-      levels.push(median + 5)
+      levels.push(median+.7)
       // The ocean is already rendered by the ocean mesh. Do not build
       // disconnected, terrain-hugging duplicate water triangles along it.
       oceanComponents.push(env.water && (touchesBoundary || median <= env.seaLevel + 10))
     }
+    const beds=new Float32Array(labels.length).fill(NaN)
+    for (let i=0;i<labels.length;i++) {
+      const id=labels[i]
+      if (id && !oceanComponents[id]) beds[i]=levels[id]
+    }
+    this.terrain.fitLakeBeds(side,step,beds,values)
     for (let row = 0; row < n; row++) {
       for (let col = 0; col < n; col++) {
+        const cell=row*side+col
+        if (Math.max(values[cell],values[cell+1],values[cell+side],values[cell+side+1])<.18) continue
         const x = (col / n - 0.5) * span
         const z = (row / n - 0.5) * span
         const corners = [
@@ -330,33 +342,29 @@ export class Landscape {
           labels[row * side + col], labels[row * side + col + 1],
           labels[(row + 1) * side + col + 1], labels[(row + 1) * side + col],
         ]
-        if (corners.every((p) => p.value < 0.5)) continue
+        // Tuck the water under the graded shore. The visible edge is the
+        // intersection with the terrain, not a second raised bank ribbon.
+        let component=cornerLabels.find(id=>id!==0)
+        if (!component) {
+          for (let r=Math.max(0,row-1);r<=Math.min(n,row+2) && !component;r++)
+            for (let c=Math.max(0,col-1);c<=Math.min(n,col+2);c++)
+              if (labels[r*side+c]) { component=labels[r*side+c]; break }
+        }
+        if (!component || oceanComponents[component]) continue
         const y = this.terrain.renderedHeight(x + step / 2, z + step / 2)
         // Ocean pixels are already rendered by the sea plane.
         if (env.water && y <= env.seaLevel + 10) continue
         for (const triangle of [[0, 1, 2], [0, 2, 3]]) {
-          const { polygon: clipped, crossings } = clipWetTriangle(triangle.map((i) => corners[i]))
+          const { polygon: clipped } = clipWetTriangle(triangle.map((i) => corners[i]),.18)
           if (clipped.length < 3) continue
-          const wetCorner = triangle.find((i) => cornerLabels[i] !== 0)!
-          const component = cornerLabels[wetCorner]
-          if (oceanComponents[component]) continue
           const level = levels[component]
           const base = positions.length / 3
           for (const point of clipped) {
-            const height = Math.max(level, this.terrain.renderedHeight(point.x, point.z) + 4)
-            positions.push(point.x, height, point.z)
+            positions.push(point.x, level, point.z)
             uvs.push(point.x, point.z)
-            waveWeights.push(Math.max(0, Math.min(1, (point.value - 0.5) / 0.3)))
+            waveWeights.push(Math.max(0, Math.min(1, (point.value - 0.5) * 2)))
           }
           for (let k = 1; k < clipped.length - 1; k++) indices.push(base, base + k + 1, base + k)
-          if (crossings.length === 2) {
-            const inside = triangle.map((i) => corners[i]).find((point) => point.value >= 0.5)!
-            const midX = (crossings[0].x + crossings[1].x) / 2
-            const midZ = (crossings[0].z + crossings[1].z) / 2
-            const dx = midX - inside.x, dz = midZ - inside.z
-            const length = Math.hypot(dx, dz) || 1
-            this.addBank(banks, crossings[0], crossings[1], dx / length, dz / length, 42, level)
-          }
         }
       }
     }
@@ -372,7 +380,6 @@ export class Landscape {
     const mesh = new THREE.Mesh(geometry, this.streamMaterial)
     mesh.frustumCulled = false
     this.group.add(mesh)
-    this.finishBank(banks)
   }
 
   private buildStreams(env: EnvironmentDef, rnd: () => number) {
@@ -389,7 +396,7 @@ export class Landscape {
       for (let step = 0; step < 110; step++) {
         const y = this.terrain.renderedHeight(x, z)
         const disturbed = this.isFissure
-          ? Math.abs(x - fissureTrace(z)) < 7000
+          ? Math.abs(z)<3650 && Math.abs(x - fissureTrace(z,env.id)) < 800
           : Math.hypot(x, z) < this.radius * 1.6
         if (y < env.seaLevel + 10 || disturbed) break
         path.push(new THREE.Vector3(x, y, z))

@@ -1,5 +1,6 @@
 import type { VolcanoKind } from './data'
 import { clamp, smoothstep } from '../lib/noise'
+import { fissures } from './fissure'
 
 export type FormationProcess = 'lava' | 'tephra' | 'extrusion' | 'pillow' | 'steam-blast' | 'collapse' | 'fracture' | 'resurgence'
 export interface FormationEvent {
@@ -24,14 +25,14 @@ export const FORMATION_EVENTS: Record<VolcanoKind, FormationEvent[]> = {
   shield: Array.from({ length: 6 }, (_, i) => event('lava', .1 + i * .13, .32 + i * .13, i * 2.4)),
   cinder: Array.from({ length: 9 }, (_, i) => event('tephra', .13 + i * .09, .21 + i * .09, i * 2.4)),
   caldera: [
-    event('lava', .09, .25, 1.2), event('lava', .24, .42, 3.8),
-    event('tephra', .43, .62), event('collapse', .59, .86), event('resurgence', .86, .98),
+    event('fracture', .09, .40),
+    event('tephra', .43, .82), event('collapse', .59, .86), event('resurgence', .90, .99),
   ],
   dome: Array.from({ length: 4 }, (_, i) => event('extrusion', .12 + i * .19, .36 + i * .19, i * 2.4)),
   submarine: Array.from({ length: 6 }, (_, i) => event('pillow', .1 + i * .13, .32 + i * .13, i * 2.4)),
   fissure: [
-    event('fracture', .04, .2),
-    ...Array.from({ length: 5 }, (_, i) => event('lava', .16 + i * .14, .4 + i * .14, i % 2 ? 0 : Math.PI, (i - 2) * .7)),
+    event('fracture', .015, .3),
+    ...fissures.map(s=>event('lava',s.start,s.end,0,s.focus)),
   ],
   maar: Array.from({ length: 6 }, (_, i) => event('steam-blast', .16 + i * .12, .27 + i * .12, i * 2.4)),
 }
@@ -55,8 +56,8 @@ export const FORMATION_STAGES: Record<VolcanoKind, FormationStage[]> = {
   caldera: [
     { start: 0, label: 'Building the pre-collapse complex', explanation: 'An existing volcanic complex overlies a large magma reservoir.' },
     { start: .43, label: 'Explosive withdrawal of chamber magma', explanation: 'A large eruption removes magma and sends ash and pyroclastic density currents outward.' },
-    { start: .59, label: 'Roof blocks dropping along ring faults', explanation: 'Loss of support causes roof collapse. A caldera is primarily a subsidence structure, not an explosion crater.' },
-    { start: .86, label: 'Resurgent uplift after collapse', explanation: 'Renewed pressure can lift the caldera floor. A low lake may occupy the depression later.' },
+    { start: .59, label: 'Ring-fault subsidence · pyroclastic currents', explanation: 'Withdrawal removes support: the broad floor subsides while ash-rich currents spread outward. The roof is not blasted upward as a ring of lava fountains.' },
+    { start: .90, label: 'Later resurgent uplift · geological time-lapse', explanation: 'This later interval is time-compressed: renewed pressure may lift the floor. Domes and lakes can develop later, not instantly during the explosive collapse.' },
   ],
   dome: [
     { start: 0, label: 'Viscous magma approaching the vent', explanation: 'Silica-rich magma is too viscous to spread into long, thin flows.' },
@@ -70,7 +71,8 @@ export const FORMATION_STAGES: Record<VolcanoKind, FormationStage[]> = {
   ],
   fissure: [
     { start: 0, label: 'Extension opening a dike-fed fissure', explanation: 'A magma-filled dike propagates through fractures; vents open along a line rather than one summit.' },
-    { start: .16, label: 'Lava curtains advancing along the crack', explanation: 'Successive fissure segments feed fountains and lava sheets; spatter accumulates beside the vents.' },
+    { start: .14, label: 'Lava curtains advancing along the crack', explanation: 'Successive fissure segments feed fountains and lava sheets; spatter accumulates beside the vents.' },
+    { start: .46, label: 'Fountains concentrating at main vents', explanation: 'Short-lived cracks fall quiet as discharge concentrates at persistent vents, building asymmetric spatter cones.' },
     { start: .75, label: 'Overlapping sheets cooling into a lava field', explanation: 'Basalt floods the adjacent ground while small ramparts mark the fissure.' },
   ],
   maar: [
@@ -107,6 +109,7 @@ export function depositionFraction(kind: VolcanoKind, progress: number, delay = 
 
 export function formationKeyframes(kind: VolcanoKind) {
   const times = [0, .06, .12, .3, .5, .7, .9, .96, 1]
+  if (kind === 'caldera') times.push(.55) // ring mouths begin opening
   for (const e of FORMATION_EVENTS[kind]) times.push(e.start, (e.start + e.end) / 2, e.end)
   return [...new Set(times.map(t => Math.min(1, Math.round(t * 10000) / 10000)))].sort((a, b) => a - b)
 }

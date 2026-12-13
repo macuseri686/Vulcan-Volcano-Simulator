@@ -18,7 +18,8 @@ const maps = computed(() => {
   <section class="site-selector" aria-labelledby="site-heading">
     <div class="section-heading"><h3 id="site-heading">Survey charts</h3><span>7 field sites</span></div>
     <div class="site-grid" role="group" aria-label="Environment map thumbnails">
-      <SelectionTooltip v-for="{ env, map } in maps" :key="env.id" v-slot="{ describedBy }" :heading="env.subtitle" :summary="env.note">
+      <SelectionTooltip v-for="{ env, map } in maps" :key="env.id" v-slot="{ describedBy }" :heading="env.subtitle" :summary="env.note"
+        :facts="[{ label: 'Location', value: env.location }]">
       <button class="site-card"
         :class="{ active: state.envId === env.id }" :aria-pressed="state.envId === env.id"
         :aria-label="`${env.name} — ${env.subtitle}`" :aria-describedby="describedBy" :disabled="locked"

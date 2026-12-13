@@ -434,7 +434,7 @@ export const VOLCANO_TYPES: VolcanoType[] = [
       humidity: 70,
       snowLine: 3200,
     },
-    camera: { distance: 3000, elevation: 8, azimuth: 18 },
+    camera: { distance: 3000, elevation: 22, azimuth: 61 },
     site: 'rift',
   },
   {
@@ -546,6 +546,7 @@ export function typeDefaults(kind: VolcanoKind): Params {
 
 export interface EnvironmentDef {
   id: string
+  location: string
   numeral: string
   name: string
   subtitle: string
@@ -574,6 +575,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     id: 'ocean',
     numeral: '01',
     name: 'Open Ocean',
+    location: 'Pacific Ocean · simulated island arc',
     subtitle: 'Island arc · sea level',
     note: 'A seamount breaches the Pacific. Steam, surf and a brand-new coastline.',
     platform: -420,
@@ -598,6 +600,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     weather: 'storm',
     numeral: '02',
     name: 'Mountain Arc',
+    location: 'Nisqually Valley, Mount Rainier, Washington, USA',
     subtitle: 'Continental arc · alpine',
     note: 'A glaciated cordillera on a subduction margin. Snowfields and thin air.',
     platform: 620,
@@ -621,6 +624,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     id: 'fault',
     numeral: '03',
     name: 'Fault Line',
+    location: 'San Andreas Fault, Parkfield, California, USA',
     subtitle: 'Strike-slip · fractured crust',
     note: 'A lateral fault slices the range. Springs, scarps and offset streams.',
     platform: 760,
@@ -644,6 +648,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     id: 'rift',
     numeral: '04',
     name: 'Rift Zone',
+    location: 'Lake Naivasha, Great Rift Valley, Kenya',
     subtitle: 'Kenya Rift · Naivasha basin',
     note: 'Surveyed East African Rift terrain: fault-bounded highlands, a low basin and volcanic fissures.',
     platform: 980,
@@ -653,13 +658,13 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     snow: 0.04,
     veg: 0.55,
     sand: 0.06,
-    fogColor: '#b9a489',
-    fogDensity: 0.000016,
+    fogColor: '#bac1c4',
+    fogDensity: 0.000034,
     ground: '#5e5141',
     sky: { turbidity: 5.2, rayleigh: 1.0, mie: 0.006, mieG: 0.85 },
     hdri: 'sunset',
-    exposure: 0.68,
-    sunElevation: 25,
+    exposure: 0.87,
+    sunElevation: 38,
     sunAzimuth: 200,
     hour: 15.4,
   },
@@ -667,6 +672,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     id: 'coast',
     numeral: '05',
     name: 'Coastal Plain',
+    location: 'Kīlauea south coast, Hawaiʻi Island, USA',
     subtitle: 'Hawaiʻi Island · south coast',
     note: 'Surveyed volcanic coastline where fresh lava meets the Pacific.',
     platform: 22,
@@ -691,6 +697,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     weather: 'snow',
     numeral: '06',
     name: 'Glacial Highlands',
+    location: 'Denali, Alaska Range, Alaska, USA',
     subtitle: 'Ice cap · jökulhlaup',
     note: 'An ice-capped massif. Subglacial eruptions melt tunnels and unleash floods.',
     platform: 1280,
@@ -714,6 +721,7 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     id: 'basin',
     numeral: '07',
     name: 'Caldera Basin',
+    location: 'Long Valley Caldera, California, USA',
     subtitle: 'Ignimbrite plateau · arid',
     note: 'A sun-bleached plateau welded by ancient ash flows. Distant ring fractures.',
     platform: 1480,

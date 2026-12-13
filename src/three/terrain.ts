@@ -19,7 +19,11 @@ import { makeSnowTexture } from './snowTexture'
 import { ROCK_ALBEDO_GLSL, ROCK_FRAME_GLSL, ROCK_LAYER_BLEND, ROCK_NORMAL_GLSL } from './rockMapping'
 import { makeVentExcavation } from './ventExcavation'
 import { updateIndexedNormals } from './updateNormals'
-import { calderaPit, calderaPitDepth } from '../sim/calderaPit'
+import { calderaFloorDepth, calderaClearing, calderaVentDepth, CALDERA_COVER_GLSL } from '../sim/calderaSequence'
+import { fissureSection, riftRelief, riftBlock, type RiftSection } from '../sim/fissure'
+import { RiftWalls } from './riftWalls'
+import { TerrainLight, TERRAIN_LIGHT_GLSL } from './terrainLight'
+import { extendLakeLevels, lakeCoverage, lakeGround, refineLakeShore } from './lakeShore'
 import { craterRotation } from '../sim/craterOrientation'
 import { mappedIceWeight } from '../sim/glacier'
 import { formationKeyframes } from '../sim/formation'
@@ -51,6 +55,7 @@ interface BlastField {
 }
 
 export class Terrain {
+  readonly light = new TerrainLight()
   mesh: THREE.Mesh
   geometry: THREE.BufferGeometry
   material: THREE.MeshStandardMaterial
@@ -120,6 +125,12 @@ export class Terrain {
    */
    private formKeys: number[] = []
   private frames: Float32Array[] = []
+  private riftSections?: (RiftSection | undefined)[]
+  private riftBlockY?: Float32Array
+  private walls?: RiftWalls
+  private lakeDetail?: THREE.Mesh
+  private lakeGrade?: (x:number,z:number,y:number)=>number
+  private lakeCover?: (x:number,z:number)=>number
   private edifice: number[] = []
   private splat0 = new Float32Array(VERT_COUNT * 4)
   private splat1 = new Float32Array(VERT_COUNT * 4)
@@ -192,6 +203,9 @@ export class Terrain {
     this.geometry.setAttribute('aForest', new THREE.BufferAttribute(forest, 1))
     this.geometry.setAttribute('aIce', new THREE.BufferAttribute(ice, 2))
     this.geometry.setAttribute('aBaseHeight', new THREE.BufferAttribute(this.baseY, 1))
+    this.geometry.setAttribute('aVentDepth', new THREE.BufferAttribute(new Float32Array(VERT_COUNT), 1))
+    this.geometry.setAttribute('aRift', new THREE.BufferAttribute(new Float32Array(VERT_COUNT*4), 4))
+    this.geometry.setAttribute('aBreakTime', new THREE.BufferAttribute(new Float32Array(VERT_COUNT), 1))
     this.geometry.setIndex(indices)
     this.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), WORLD_RADIUS * 1.5)
 
@@ -223,6 +237,7 @@ export class Terrain {
       shader.uniforms.tForestFloor = { value: tex.forest.albedo }
       shader.uniforms.tForestNormal = { value: tex.forest.normal }
       shader.uniforms.tCoverMask = { value: this.coverMask }
+      Object.assign(shader.uniforms,this.light.uniforms)
       shader.uniforms.uCoverSpan = { value: this.coverSpan }
       shader.uniforms.uCoverTexel = { value: new THREE.Vector2(1 / this.coverMask.image.width, 1 / this.coverMask.image.height) }
       shader.uniforms.tLavaFootprint = { value: this.lavaFootprint.texture }
@@ -233,6 +248,7 @@ export class Terrain {
       shader.uniforms.uHasCover = { value: this.hasCoverMask ? 1 : 0 }
       shader.uniforms.uSeaLevel = { value: this.env?.seaLevel ?? 0 }
       shader.uniforms.uHasOcean = { value: this.env?.water ? 1 : 0 }
+      shader.uniforms.uKenya = { value: this.env?.id==='rift' ? 1 : 0 }
       shader.uniforms.uCoastSand = { value: this.env?.sand ?? 0 }
       shader.uniforms.uCoastReady = this.coastReadyUniform
       shader.uniforms.tSand = { value: tex.sand.albedo }
@@ -242,6 +258,8 @@ export class Terrain {
       shader.uniforms.uAsh = { value: 0 }
       shader.uniforms.uHeat = { value: 0 }
       shader.uniforms.uFormation = { value: this.progress }
+      shader.uniforms.uRiftTime = { value: -1 }
+      shader.uniforms.uCalderaCrater = { value: this.type?.id==='caldera' ? this.type.profile.crater : 0 }
       shader.uniforms.uVentRadius = { value: (this.type?.profile.crater ?? 470) / 1000 }
       shader.uniforms.uSnowLine = { value: this.params?.snowLine ?? 2800 }
       shader.uniforms.uSnowAmount = { value: this.env?.snow ?? 0 }
@@ -254,8 +272,16 @@ export class Terrain {
         .replace(
           '#include <common>',
           `#include <common>
+          ${TERRAIN_LIGHT_GLSL}
+          varying vec2 vSiteLight;
           attribute vec4 aSplat;
           attribute float aBaseHeight;
+          attribute float aVentDepth;
+          attribute vec4 aRift;
+          attribute float aBreakTime;
+          varying float vBreakTime;
+          varying vec4 vRift;
+          varying float vVentDepth;
           varying float vEdificeHeight;
           attribute vec2 aExtra;
           attribute float aShelter;
@@ -282,6 +308,10 @@ export class Terrain {
           '#include <begin_vertex>',
           `#include <begin_vertex>
           vEdificeHeight = abs(position.y-aBaseHeight);
+          vSiteLight = terrainLight(position);
+          vVentDepth = aVentDepth;
+          vRift = aRift;
+          vBreakTime = aBreakTime;
           vSplat = aSplat;
           vExtra = aExtra;
           vShelter = aShelter;
@@ -307,6 +337,7 @@ export class Terrain {
           varying float vElev;
           varying vec3 vTerrainPos;
           varying vec3 vTerrainNormal;
+          varying vec2 vSiteLight;
           uniform sampler2D tRock;
           varying float vEdificeHeight;
           uniform sampler2D tLavaPacked;
@@ -326,6 +357,7 @@ export class Terrain {
           uniform float uHasCover;
           uniform float uSeaLevel;
           uniform float uHasOcean;
+          uniform float uKenya;
           uniform float uCoastSand;
           uniform float uCoastReady;
           uniform sampler2D tSand;
@@ -336,6 +368,11 @@ export class Terrain {
           uniform float uAsh;
           uniform float uHeat;
           uniform float uFormation;
+          uniform float uRiftTime;
+          varying float vBreakTime;
+          varying vec4 vRift;
+          uniform float uCalderaCrater;
+          varying float vVentDepth;
           uniform float uVentRadius;
           uniform float uSnowLine;
           uniform float uSnowAmount;
@@ -343,6 +380,7 @@ export class Terrain {
           uniform float uMouthCleared;
           ${GLSL_NOISE}
           ${GLSL_LAND_NOISE}
+          ${CALDERA_COVER_GLSL}
           ${BEACH_BLEND_GLSL}
           ${ROCK_FRAME_GLSL}
           ${DRY_TERRAIN_BLEND_GLSL}
@@ -399,12 +437,7 @@ export class Terrain {
           '#include <map_fragment>',
           `
           vec2 baseUv = vMapUv;
-          // Evaluate derivatives before coastal cutouts discard helper lanes.
-          vec3 surfaceCross = cross(dFdx(vTerrainPos),dFdy(vTerrainPos));
-          float surfaceLength = length(surfaceCross);
-          vec3 projectionNormal = surfaceLength > 1e-8
-            ? surfaceCross/max(surfaceLength,1e-8) : normalize(vTerrainNormal);
-          projectionNormal *= dot(projectionNormal,vTerrainNormal)<0.0 ? -1.0 : 1.0;
+          vec3 projectionNormal = normalize(vTerrainNormal);
           if (vCoast.x > 0.5 && length(vTerrainPos.xz) >= ${COAST_RADIUS.toFixed(1)}) discard;
           // Replace the coarse mesh in a bounded coastal band, not another
           // raised decorative strip laid over its straight triangle edges.
@@ -429,12 +462,9 @@ export class Terrain {
           // smears vertically on the steep cone flanks, which is the single
           // biggest "painted drapery" tell; the triplanar blend keeps the
           // stone granularity square on walls, spurs and crater rims.
-          // The interpolated DEM normal can stay nearly horizontal across a
-          // newly refined coastal wall. Project against the rendered triangle
-          // itself, otherwise its top-down photograph stretches down the bank.
-          // Never admit a near-tangential projection. Even a small weight
-          // from that axis can paint long streaks over an otherwise good face.
-          vec3 tn = max(abs(projectionNormal)-vec3(.5),vec3(0.0));
+          // Blend across mesh edges; face derivatives switch photographs
+          // abruptly on neighbouring triangles of the same slope.
+          vec3 tn = max(abs(projectionNormal)-vec3(.32),vec3(0.0));
           tn = pow(tn, vec3(2.0));
           tn /= max(tn.x + tn.y + tn.z, 1e-4);
           ${ROCK_ALBEDO_GLSL}
@@ -475,6 +505,7 @@ export class Terrain {
           float ablationIce = surveyedIce * (1.0 - smoothstep(1700.0, 2800.0, vElev));
 
           vec4 w = vSplat;
+          float spatter = vRift.x*smoothstep(vBreakTime,vBreakTime+.045,uFormation);
           // Read surveyed vegetation per fragment, not interpolated between
           // sparse radial vertices. Clearing remains tied to actual uplift.
           if (uHasCover*inCover > .5) {
@@ -482,7 +513,8 @@ export class Terrain {
             float boundary = landFbm(vTerrainPos.xz*.024+31.7)-.5;
             observed = clamp(observed+boundary*.32*4.0*observed*(1.0-observed),0.0,.9);
             float vegetation = observed * smoothstep(.34,.78,normalize(vTerrainNormal).y) *
-              (1.0-smoothstep(10.0,650.0,vEdificeHeight)) * smoothstep(10.0,35.0,vElev-uSeaLevel);
+              (1.0-smoothstep(10.0,650.0,vEdificeHeight)) * smoothstep(10.0,35.0,vElev-uSeaLevel) *
+              (1.0-calderaCoverClearing(vTerrainPos.xz,uCalderaCrater,uFormation))*(1.0-spatter);
             w.x += w.w;
             w.w = min(vegetation, max(0.0,w.x));
             w.x -= w.w;
@@ -742,7 +774,54 @@ export class Terrain {
           // col already contains the sampled albedo; assigning (not
           // multiplying) avoids applying the rock map twice, which was
           // crushing every surface into muddy grey.
-          diffuseColor.rgb = col;
+          // Deep vent walls occlude skylight even under overhead sun.
+          float throat = smoothstep(20.0,225.0,vVentDepth)*smoothstep(.40,.59,uFormation);
+          if (uKenya>.5) {
+            // Dry grasses dominate the terraces. Broken green scrub follows
+            // the moister drainage and mapped woodland; scarps expose tuff.
+            float shrubs=landFbm(vTerrainPos.xz*.039+19.0);
+            float tuft=vnoise(vTerrainPos.xz*.18+31.0);
+            float district=landFbm(vTerrainPos.xz*vec2(.00052,.00031)+12.8);
+            float swale=landFbm(vTerrainPos.xz*vec2(.0031,.0015)+district*2.3);
+            float moisture=district*.52+swale*.31+shrubs*.13+tuft*.04+
+              (hollow-.5)*.32+livingForest*.36+smoothstep(2050.,2460.,vElev)*.09;
+            float brush=smoothstep(.561,.624,moisture);
+            float terrace=smoothstep(.82,.982,projectionNormal.y+(shrubs-.5)*.085);
+            vec3 straw=mix(vec3(.31,.181,.091),vec3(.56,.418,.214),
+              smoothstep(.29,.68,swale*.68+macro2*.32))*(.62+grain*.44+tuft*.31);
+            vec3 savanna=mix(straw,mix(vec3(.105,.122,.049),vec3(.029,.059,.024),
+              smoothstep(.59,.73,moisture))*(.49+shrubs*.62+tuft*.45),brush);
+            float beds=vElev+swale*26.+shrubs*5.2;
+            float band=landNoise(vec2(beds*.105,district*4.))*.32+macro3*.36+shrubs*.32;
+            vec3 tuff=mix(vec3(.071,.055,.043),vec3(.33,.22,.131),band);
+            vec3 ground=mix(tuff*(.32+shrubs*.45+grain*.38+rockPhoto.r*2.3),savanna,terrace)*terrainVariation;
+            col=mix(col,ground,.93*(1.0-lavaStone)*(1.0-livingForest*.91)*(1.0-w.z)*(1.0-w.y));
+          }
+          col = mix(col,cRock*vec3(1.26,1.04,.89),spatter);
+          col *= 1.0-.89*vRift.y*spatter;
+          if (vCoast.x<0.) {
+            float wetSand=1.-smoothstep(.1,1.6,vCoast.y);
+            vec3 sediment=mix(vec3(.26,.206,.128),vec3(.073,.066,.044),wetSand);
+            col=mix(col,sediment*(.6+lumSand*.52+grain*.32),
+              smoothstep(.04,.82,-vCoast.x+(macro2-.5)*.32)*.9);
+          }
+          // Fade the pre-eruption sky horizon on newly constructed ground.
+          float siteAO=min(.58,vSiteLight.x*1.7)*(1.-smoothstep(12.,180.,vEdificeHeight));
+          col*=1.-siteAO-.13*smoothstep(.55,.96,hollow);
+          #if NUM_DIR_LIGHTS > 0
+            vec3 lightDir=directionalLights[0].direction;
+            float aspect=dot(mat3(viewMatrix)*projectionNormal,lightDir);
+            float flatLight=dot(viewMatrix[1].xyz,lightDir);
+            float lee=smoothstep(.0,.46,flatLight-aspect);
+            col*=1.-lee*.28;
+          #endif
+          diffuseColor.rgb = col * (1.0-.96*throat);
+          // Emission lies on the cut itself, beneath the spatter jets.
+          float clock = uRiftTime<0.0 ? uFormation : uRiftTime;
+          float molten = step(.1,vRift.z)*smoothstep(vRift.z,vRift.z+.025,clock)*
+            (1.0-smoothstep(vRift.w-.02,vRift.w+.025,clock));
+          totalEmissiveRadiance += vec3(4.2,.42,.012)*molten*
+            smoothstep(.64,1.05,vRift.y+contactDetail*.35);
           `,
         )
         .replace(
@@ -803,6 +882,16 @@ export class Terrain {
           }`,
         )
         .replace(
+          '#include <lights_fragment_begin>',
+          THREE.ShaderChunk.lights_fragment_begin.replace(
+            'getDirectionalLightInfo( directionalLight, directLight );',
+            `getDirectionalLightInfo( directionalLight, directLight );
+            #if UNROLLED_LOOP_INDEX == 0
+              directLight.color *= 1.0 - vSiteLight.y*.94;
+            #endif`,
+          ),
+        )
+        .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
           // Snow and ice carry a sheen; bare rock stays matte. One material,
@@ -838,6 +927,7 @@ export class Terrain {
   }
 
   build(env: EnvironmentDef, type: VolcanoType, params: Params) {
+    this.light.setSite(env.id)
     this.setCoastReady(false)
     this.lavaRock.fill(0)
     this.lavaFootprint.clear(type.profile.radius * (type.id === 'fissure' ? 2 : 1.1))
@@ -847,6 +937,9 @@ export class Terrain {
     this.blastDamage = 0
     this.revisionCount++
     this.blastField = null
+    this.walls?.dispose()
+    this.walls=undefined
+    this.clearLakeDetail()
     this.env = env
     this.coastSeaUniform.value = env.seaLevel
     this.type = type
@@ -871,6 +964,7 @@ export class Terrain {
     if (this.uniforms.uSeaLevel) {
       this.uniforms.uSeaLevel.value = env.seaLevel
       this.uniforms.uHasOcean.value = env.water ? 1 : 0
+      this.uniforms.uKenya.value = env.id==='rift' ? 1 : 0
       this.uniforms.uCoastSand.value = env.sand
     }
     if (this.uniforms.uVentRadius) this.uniforms.uVentRadius.value = type.profile.crater / 1000
@@ -885,21 +979,37 @@ export class Terrain {
     }
 
     const forest = this.geometry.getAttribute('aForest') as THREE.BufferAttribute
+    const vents = this.geometry.getAttribute('aVentDepth') as THREE.BufferAttribute
+    const rift = this.geometry.getAttribute('aRift') as THREE.BufferAttribute
+    const breaks = this.geometry.getAttribute('aBreakTime') as THREE.BufferAttribute
+    this.riftSections=type.id==='fissure' ? new Array(VERT_COUNT) : undefined
+    this.riftBlockY=type.id==='fissure' ? new Float32Array(VERT_COUNT) : undefined
     const corrections = new Float32Array(VERT_COUNT)
     for (let i = 0; i < VERT_COUNT; i++) {
       const x = this.xs[i]
       const z = this.zs[i]
       this.baseY[i] = baseHeight(env, x, z, rv)
       corrections[i] = summitGroundCorrection(env, type, x, z)
-      this.volY[i] = volcanoHeight(type, params, x, z, 1, rotation) + corrections[i]
+      vents.setX(i,type.id==='caldera' ? calderaVentDepth(type.profile.crater,x,z) : 0)
+      const section=type.id==='fissure' ? fissureSection(x,z,env.id) : undefined
+      if (this.riftSections && this.riftBlockY) {
+        this.riftSections[i]=section
+        this.riftBlockY[i]=riftBlock(x,z,env.id)
+        this.volY[i]=this.riftBlockY[i]+(section ? riftRelief(section,1) : 0)
+      } else this.volY[i] = volcanoHeight(type, params, x, z, 1, rotation) + corrections[i]
+      breaks.setX(i,section?.onset??0)
+      rift.setXYZW(i,section?.apron??0,section?.cut??0,section?.opening??0,section?.end??0)
       this.distK[i] = Math.hypot(x, z) / 1000
       this.rockDistance[i] = type.id === 'fissure'
-        ? Math.hypot(x - fissureTrace(z), Math.max(0, Math.abs(z) - rv * 1.5)) / rv
+        ? Math.hypot(x - fissureTrace(z,env.id), Math.max(0, Math.abs(z) - rv * 1.5)) / rv
         : Math.hypot(x, z) / rv
       const cover = landCoverAt(env.id, x, z)
       forest.setX(i, cover === 10 || cover === 95 ? 1 : 0)
     }
     forest.needsUpdate = true
+    vents.needsUpdate = true
+    rift.needsUpdate = true
+    breaks.needsUpdate = true
 
     // Only vertices inside the edifice footprint change during formation.
     // Skipping the rest cuts the keyframe cost by two thirds.
@@ -907,11 +1017,13 @@ export class Terrain {
     this.edifice = []
     for (let i = 0; i < VERT_COUNT; i++) {
       if (type.id === 'fissure'
-        ? Math.abs(this.xs[i] - fissureTrace(this.zs[i])) < 7000
+        ? Math.abs(this.zs[i])<3900 && Math.abs(this.xs[i])<(env.id==='fault' ? 3800 : 2100)
         : Math.hypot(this.xs[i], this.zs[i]) < reach) this.edifice.push(i)
     }
 
-    this.formKeys = formationKeyframes(type.id)
+    // Interpolating a handful of whole-edifice frames opened entire cracks
+    // at once. Evaluate the moving front at each vertex's own arrival time.
+    this.formKeys = type.id==='fissure' ? [] : formationKeyframes(type.id)
     this.frames = this.formKeys.map(() => new Float32Array(VERT_COUNT))
     for (let k = 0; k < this.formKeys.length; k++) {
       const p = this.formKeys[k]
@@ -932,6 +1044,8 @@ export class Terrain {
     this.snowProgress = 0
     this.lastSnowWrite = 0
     if (this.uniforms.uFormation) this.uniforms.uFormation.value = 0
+    if (this.uniforms.uCalderaCrater) this.uniforms.uCalderaCrater.value =
+      type.id==='caldera' ? type.profile.crater : 0
     // Curvature is a property of the finished surface; bake it before either
     // splat pass so both the bare site and the edifice share it.
     this.applyProgress(1)
@@ -946,11 +1060,16 @@ export class Terrain {
     this.bakeSplat(0, this.splat0, this.extra0)
     this.applyProgress(0)
     this.writeSplat(0)
+    if (this.riftSections) this.walls=new RiftWalls(this.mesh,this.riftSections,env.id)
     this.built = true
   }
 
   /** Height of the edifice part at progress p, interpolated between keys. */
   private frameHeight(i: number, p: number) {
+    if (this.riftSections && this.riftBlockY) {
+      const section=this.riftSections[i]
+      return this.riftBlockY[i]*smoothstep(.015,.24,p)+(section ? riftRelief(section,p) : 0)
+    }
     const keys = this.formKeys
     const progress = clamp(p, 0, 1)
     let k = 0
@@ -1032,13 +1151,19 @@ export class Terrain {
     const sArr = splat.array as Float32Array
     const eArr = extra.array as Float32Array
     const shelter = this.geometry.getAttribute('aShelter') as THREE.BufferAttribute
+    const rift = this.type?.id==='fissure' ? this.geometry.getAttribute('aRift') : null
     // Rock and ash change during growth; snow on newly disturbed ground is
     // withheld until formation has completed. Existing snow elsewhere stays.
     const w = smoothstep(0.16, 0.92, p)
     for (let i = from; i < to; i++) {
       const distance = this.rockDistance[i]
       const influence = formationRockCover(1, this.volY[i], distance, this.rockBoundary[i], this.rockRefuge[i])
-      const localW = w * influence
+      // The inner wall crosses the old ground level. Ash still covers it
+      // where net displacement is zero, just like the rest of the collapse.
+      const onset=this.riftSections?.[i]?.onset??0
+      const clearing = rift ? rift.getX(i)*smoothstep(onset,onset+.045,p)
+        : this.type?.id==='caldera' ? calderaClearing(this.type.profile.crater,this.xs[i],this.zs[i],p) : 0
+      const localW = w * (rift ? clearing : Math.max(influence,clearing))
       shelter.setX(i, this.shelter0[i] + (this.shelter1[i] - this.shelter0[i]) * localW)
       for (let c = 0; c < 4; c++) {
         sArr[i * 4 + c] = this.splat0[i * 4 + c] + (this.splat1[i * 4 + c] - this.splat0[i * 4 + c]) * localW
@@ -1046,8 +1171,9 @@ export class Terrain {
       const disturbed = smoothstep(5, 120, Math.abs(this.positions[i * 3 + 1] - this.baseY[i] - this.skirt[i]))
       // Fresh edifice material is already rock, not vegetation stretched over
       // a growing cone. Leave untouched forested slopes at their natural cover.
-      const freshRock = formationRockCover(p, this.positions[i * 3 + 1] - this.baseY[i] - this.skirt[i],
-        distance, this.rockBoundary[i], this.rockRefuge[i])
+      const freshRock = rift ? clearing : Math.max(formationRockCover(p, this.positions[i * 3 + 1] - this.baseY[i] - this.skirt[i],
+        distance, this.rockBoundary[i], this.rockRefuge[i]),
+        clearing)
       const removedVegetation = sArr[i * 4 + 3] * freshRock
       sArr[i * 4] += removedVegetation
       sArr[i * 4 + 3] -= removedVegetation
@@ -1150,9 +1276,10 @@ export class Terrain {
       this.progSlicing = false
       this.uploadForestHeights()
       this.geometry.attributes.position.needsUpdate = true
-      if (Math.abs(p - this.splatW) > 0.1 || p >= 1) this.writeSplat(p, 1)
+      if (Math.abs(p - this.splatW) > (this.riftSections ? .018 : .1) || p >= 1) this.writeSplat(p, 1)
       this.normalTick++
-      if (this.normalTick % 480 === 0 || p >= 1) this.geometry.computeVertexNormals()
+      if (this.normalTick % 6 === 0 || p >= 1) this.geometry.computeVertexNormals()
+      this.walls?.update(p)
     }
   }
 
@@ -1168,7 +1295,8 @@ export class Terrain {
     this.geometry.attributes.position.needsUpdate = true
     if (Math.abs(p - this.splatW) > 0.1 || p >= 1) this.writeSplat(p)
     this.normalTick++
-    if (this.normalTick % 480 === 0 || p >= 1) this.geometry.computeVertexNormals()
+    if (this.normalTick % 6 === 0 || p >= 1 || p===0) this.geometry.computeVertexNormals()
+    this.walls?.update(p)
   }
 
   /** Deposits relax into the surveyed shape over the last stretch of formation. */
@@ -1298,7 +1426,7 @@ export class Terrain {
   /** A simplified, persistent summit and flank scar from a lateral blast. */
   private scarHeight(x: number, z: number, damage = this.blastDamage) {
     if (!damage) return 0
-    if (this.type.id === 'caldera') return -calderaPitDepth(this.type, x, z, damage)
+    if (this.type.id === 'caldera') return -calderaFloorDepth(this.type.profile.crater,this.type.profile.height,x,z,damage)
     if (this.type.id === 'strato') {
       return -(this.ventCut?.depth(x, z) ?? 0) * clamp(damage / 0.20, 0, 1)
     }
@@ -1313,8 +1441,7 @@ export class Terrain {
   get revision() { return this.revisionCount }
   get excavationRadius() {
     if (this.type.id === 'caldera') {
-      const pit = calderaPit(this.type)
-      return Math.hypot(pit.x, pit.z) + pit.radius * 1.1
+      return this.type.profile.crater*1.9
     }
     return this.type.id === 'strato'
       ? this.ventCut?.extent ?? this.type.profile.crater * 2.2
@@ -1461,7 +1588,7 @@ export class Terrain {
   }
 
   analyticProgress(x: number, z: number) {
-    return this.analyticBase(x, z) + formationHeight(this.type, this.params, x, z, this.progress, craterRotation(this.env, this.type)) +
+    return this.analyticBase(x, z) + formationHeight(this.type, this.params, x, z, this.progress, craterRotation(this.env, this.type), undefined, this.env.id) +
       summitGroundCorrection(this.env, this.type, x, z) * smoothstep(0, 0.8, this.progress)
   }
 
@@ -1659,6 +1786,10 @@ export class Terrain {
     if (this.uniforms.uHeat) this.uniforms.uHeat.value = v
   }
 
+  setRiftTime(p:number) {
+    if (this.uniforms.uRiftTime) this.uniforms.uRiftTime.value=p
+  }
+
   get progressValue() {
     return this.progress
   }
@@ -1713,13 +1844,81 @@ export class Terrain {
    */
   renderedHeight(x: number, z: number) {
     const coarse = this.renderedSample(x, z)
-    return this.coastReady ? this.coastHeight(x, z, coarse) : coarse
+    const ground=this.lakeGrade ? this.lakeGrade(x,z,coarse) : coarse
+    return this.coastReady ? this.coastHeight(x, z, ground) : ground
   }
 
   setCoastReady(ready: boolean) {
     this.coastReady = ready
     this.coastReadyUniform.value = ready ? 1 : 0
     if (this.uniforms.uCoastReady) this.uniforms.uCoastReady.value = ready ? 1 : 0
+  }
+
+  /** Reconcile low banks and DEM noise with the observed lake footprint.
+   * Include the corners of coarse cells crossing the waterline, but keep
+   * high ground (cliffs, volcanic islands) and later deformation intact. */
+  fitLakeBeds(side:number,step:number,levels:Float32Array,mask:Float32Array) {
+    if (this.progress>0 || this.lakeCover) return
+    const extended=extendLakeLevels(side,levels)
+    this.lakeCover=(x,z)=>lakeCoverage(x,z,side,step,mask,extended)
+    // The static detail must never cover a growing volcano. Within its
+    // footprint grade the original vertices so deformation stays additive.
+    const moving=new Uint8Array(VERT_COUNT)
+    for (const i of this.edifice) moving[i]=1
+    const grade=(x:number,z:number,y:number,coast?:THREE.BufferAttribute|THREE.InterleavedBufferAttribute,index?:number)=>
+      lakeGround(x,z,y,side,step,mask,extended,coast,index)
+    const nearby=new Uint8Array(VERT_COUNT)
+    let changed=false
+    for (let i=0;i<VERT_COUNT;i++) {
+      const x=this.xs[i],z=this.zs[i]
+      const col=Math.round(x/step+(side-1)/2),row=Math.round(z/step+(side-1)/2)
+      if (col<0 || row<0 || col>=side || row>=side) continue
+      const ring=Math.floor(i/SEGMENTS)
+      const reach=Math.ceil(Math.max(terrainRingRadius(ring)*Math.PI*2/SEGMENTS,
+        terrainRingRadius(ring+1)-terrainRingRadius(ring))/step)
+      // Only the transition needs tessellation. Include a guard row so
+      // the outer edges retain their original positions and normals.
+      const radius=reach+1
+      for (let r=Math.max(0,row-radius);r<=Math.min(side-1,row+radius) && !nearby[i];r++) {
+        for (let c=Math.max(0,col-radius);c<=Math.min(side-1,col+radius);c++) {
+          const k=r*side+c
+          if (Number.isFinite(extended[k]) && mask[k]>0 && mask[k]<1) {
+            nearby[i]=1
+            break
+          }
+        }
+      }
+      const level=levels[row*side+col]
+      const bed=moving[i] ? grade(x,z,this.baseY[i]) :
+        Number.isFinite(level) && mask[row*side+col]>=1 ? level-3 : this.baseY[i]
+      if (bed===this.baseY[i]) continue
+      this.positions[i*3+1]+=bed-this.baseY[i]
+      this.baseY[i]=bed
+      this.forestSurfaceData[i*4]=this.positions[i*3+1]
+      changed=true
+    }
+    this.lakeDetail=refineLakeShore(this.mesh,nearby,moving,grade)
+    if (this.lakeDetail) this.lakeGrade=(x,z,y)=>{
+      const active=this.type.id==='fissure' ? Math.abs(z)<3900 && Math.abs(x)<(this.env.id==='fault' ? 3800 : 2100) :
+        x*x+z*z<(this.type.profile.radius*1.5)**2
+      return active ? y : grade(x,z,y)
+    }
+    if (!changed) return
+    this.geometry.attributes.position.needsUpdate=true
+    this.geometry.attributes.aBaseHeight.needsUpdate=true
+    this.geometry.computeVertexNormals()
+    this.uploadForestHeights()
+    this.walls?.update(0)
+  }
+
+  private clearLakeDetail() {
+    this.lakeGrade=undefined
+    this.lakeCover=undefined
+    if (!this.lakeDetail) return
+    this.lakeDetail.removeFromParent()
+    this.lakeDetail.geometry.dispose()
+    this.lakeDetail=undefined
+    this.geometry.setDrawRange(0,Infinity)
   }
 
   linkShore(uniforms: Record<string, THREE.IUniform>) {
@@ -1736,6 +1935,8 @@ export class Terrain {
 
   /** Same triangle interpolation as the visible material, for detailed trees. */
   forestSurfaceAt(x: number, z: number) {
+    // The survey's dry pixel can extend over the smoothed waterline.
+    if (this.lakeCover && this.lakeCover(x,z)>.12) return {vegetation:0,snow:0}
     return { vegetation: this.renderedSample(x, z, 3), snow: this.renderedSample(x, z, 2) }
   }
 
@@ -1760,6 +1961,10 @@ export class Terrain {
       const wb = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / denom
       const wc = 1 - wa - wb
       if (wa < -1e-5 || wb < -1e-5 || wc < -1e-5) return null
+      if (component<0 && this.walls) {
+        const refined=this.walls.height(a,c,wa,wb,wc)
+        if (refined!==undefined) return refined
+      }
       return wa * value(a) + wb * value(b) + wc * value(c)
     }
     // A polygonal ring lies just inside its circular radius; checking the
@@ -1802,8 +2007,8 @@ export class Terrain {
         const j = (sector % SEGMENTS + SEGMENTS) % SEGMENTS, next = (j + 1) % SEGMENTS
         const a = (ring - 1) * SEGMENTS + j, b = (ring - 1) * SEGMENTS + next
         const c = ring * SEGMENTS + j, d = ring * SEGMENTS + next
-        yield [point(a), point(d), point(c)]
-        yield [point(a), point(b), point(d)]
+        if (!this.walls || !(yield* this.walls.triangles(a,c,minX,minZ,maxX,maxZ))) yield [point(a), point(d), point(c)]
+        if (!this.walls || !(yield* this.walls.triangles(a,d,minX,minZ,maxX,maxZ))) yield [point(a), point(b), point(d)]
       }
     }
   }
@@ -1813,6 +2018,9 @@ export class Terrain {
   }
 
   dispose() {
+    this.light.dispose()
+    this.walls?.dispose()
+    this.clearLakeDetail()
     this.lavaFootprint.dispose()
     this.lavaHeatMap.dispose()
     this.forestSurfaceTexture.dispose()

@@ -240,7 +240,8 @@ export class SkyRig {
     this.sun.color.copy(sunColor)
     this.sun.position.copy(this.sunDir).multiplyScalar(15000)
     this.sun.target.position.set(0, 0, 0)
-    this.sun.intensity = daylight * 3.6 * solar.sunVisibility * (1 - this.dim * 0.62) * (1-storm*.95)
+    const drySun = env.id==='rift' && this.weather==='clear'
+    this.sun.intensity = daylight * (drySun ? 5.1 : 3.6) * solar.sunVisibility * (1 - this.dim * 0.62) * (1-storm*.95)
     this.scene.environmentIntensity = (.018 + daylight * .402) * (1 - this.dim * .4) * (1-storm*.55) * (1-warm*.65)
     this.moon.position.copy(this.sunDir).multiplyScalar(-15000)
     this.moon.intensity = (1 - daylight) * .12
@@ -258,6 +259,11 @@ export class SkyRig {
     this.fill.position.normalize().multiplyScalar(12000)
     this.fill.color.set(0xa8c6e8).lerp(new THREE.Color(0x939da8), storm)
     this.fill.intensity = daylight * .36 * (1 - this.dim * 0.5) * (1-storm*.5)
+    if (drySun) {
+      this.scene.environmentIntensity *= .53
+      this.hemi.intensity *= .72
+      this.fill.intensity *= .48
+    }
 
     const turb = env.sky.turbidity + this.dim * 3.2 + (1 - daylight) * 3
     const ray = env.sky.rayleigh * (1 - this.dim * 0.2) + (1 - daylight) * 0.6
@@ -326,6 +332,8 @@ export class SkyRig {
     this.sun.target.position.set(x, y, z)
     this.sun.position.copy(this.sun.target.position).addScaledVector(this.sunDir, 15000)
     this.sun.shadow.normalBias = 6 - 5.6 * local
+    // A fixed depth bias detached nearby tree shadows by over ten metres.
+    this.sun.shadow.bias = -texel*.82/(shadowCamera.far-shadowCamera.near)
     const moonCamera = this.moon.shadow.camera as THREE.OrthographicCamera
     moonCamera.left = moonCamera.bottom = -extent
     moonCamera.right = moonCamera.top = extent
@@ -333,6 +341,7 @@ export class SkyRig {
     this.moon.target.position.copy(this.sun.target.position)
     this.moon.position.copy(this.moon.target.position).addScaledVector(this.sunDir, -15000)
     this.moon.shadow.normalBias = this.sun.shadow.normalBias
+    this.moon.shadow.bias = this.sun.shadow.bias
   }
 
   dispose() {
