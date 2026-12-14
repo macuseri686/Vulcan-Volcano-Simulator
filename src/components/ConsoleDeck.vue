@@ -25,17 +25,18 @@ onBeforeUnmount(() => window.clearTimeout(steamTimer))
 const busy = computed(() => !!state.survey || state.phase === 'forming' || state.phase === 'erupting')
 const canErupt = computed(() => state.phase === 'armed' || state.phase === 'aftermath')
 const progress = computed(() => Math.min(100, Math.max(0, Math.round(state.telemetry.progress * 100))))
+const stage=computed(()=>formationStage(state.typeId,state.telemetry.progress,state.envId))
 const label = computed(() => state.survey ? 'Preparing site' : ({
-  idle: 'Ready to form', forming: 'Building the volcano', armed: 'Ready to erupt',
+  idle: 'Ready to form', forming: state.envId==='columbia' ? 'Columbia River basalts' : 'Building the volcano', armed: 'Ready to erupt',
   erupting: 'Eruption in progress', aftermath: 'Sequence complete',
 })[state.phase])
 const description = computed(() => state.survey ? ({
   terrain: 'Mapping the terrain…', water: 'Tracing waterways…', forest: 'Placing vegetation…',
 })[state.survey] : ({
-  idle: 'Choose a location, then begin.',
-  forming: formationStage(state.typeId, state.telemetry.progress).label,
-  armed: `${state.derived.style} eruption predicted`,
-  erupting: `${state.derived.style} · ${progress.value}% complete`,
+  idle: state.envId==='columbia' ? 'Miocene · ~16 million years ago' : 'Choose a location, then begin.',
+  forming: stage.value.label,
+  armed: state.envId==='columbia' ? 'Trigger another basalt flood' : `${state.derived.style} eruption predicted`,
+  erupting: `${state.envId==='columbia' ? 'Basalt flood' : state.derived.style} · ${progress.value}% complete`,
   aftermath: 'Observe the deposits or begin again.',
 })[state.phase])
 const buttonLabel = computed(() => state.survey ? 'Loading…' : ({
@@ -57,7 +58,7 @@ function run() { if (!busy.value) canErupt.value ? actions.erupt() : actions.for
       class="sequence-status"
       :value="state.surveyFailed ? 'Site unavailable' : label"
       :label="state.surveyFailed ? 'Previous view restored. Try again.' : description"
-      :detail-title="state.phase === 'forming' ? `Geological time-lapse: ${formationStage(state.typeId, state.telemetry.progress).explanation}` : undefined"
+      :detail-title="state.phase === 'forming' ? `Geological time-lapse: ${stage.explanation}` : undefined"
     />
     <div class="sequence-actions">
       <button class="secondary-button reset-button" :disabled="busy || state.phase === 'idle'" title="Reset location (R)" @click="actions.reset()"><UiIcon name="reset" /><span>Reset</span></button>

@@ -157,7 +157,8 @@ export const actions = {
     // Each specimen is normally surveyed on its characteristic ground — a
     // shield on the ocean, a fissure swarm in a rift, a maar on a plateau.
     // The site dial can still be moved afterwards.
-    const keepSite = (state.envId==='fault' && kind!=='submarine') || (state.envId==='ocean' && kind==='fissure')
+    const keepSite = (state.envId==='fault' && kind!=='submarine') ||
+      (['ocean','columbia'].includes(state.envId) && kind==='fissure')
     const site = ENV_BY_ID[keepSite ? state.envId : t.site]
     const moved = !!site && state.envId !== site.id
     if (moved) {
@@ -179,6 +180,10 @@ export const actions = {
     if (!env) return
     if (state.survey && id===state.envId) return
     rememberSite()
+    if(id==='columbia' && state.typeId!=='fissure'){
+      state.typeId='fissure'
+      state.params=typeDefaults('fissure')
+    }
     state.envId = id
     state.hour = env.hour
     state.phase = 'idle'
@@ -223,6 +228,7 @@ export const actions = {
     state.phase = 'erupting'
     state.telemetry.progress = 0
     bridge?.erupt()
+    if(state.envId==='columbia')return pushLog('ERUPT — renewed basalt flooding along the western lowlands.', 'hot')
     const d = state.derived
     pushLog(`ERUPT — ${d.style} phase. Plume ${d.columnKm.toFixed(1)} km.`, 'hot')
   },
@@ -309,6 +315,7 @@ export const actions = {
       derived: { ...d },
       params: { ...state.params },
     }
+    if(state.envId==='columbia')return pushLog('Flood ended. Basalt has cooled across the lowlands.', 'ok')
     pushLog(`Eruption ended. VEI ${d.vei}, ${d.volumeKm3.toFixed(3)} km³ DRE.`, 'hot')
     pushLog('Collecting field observations…', 'normal')
   },

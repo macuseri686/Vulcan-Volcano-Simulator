@@ -741,6 +741,19 @@ export const ENVIRONMENTS: EnvironmentDef[] = [
     sunAzimuth: 235,
     hour: 14.7,
   },
+  {
+    id: 'columbia',
+    numeral: '08',
+    name: 'Columbia River',
+    location: 'Washington & Oregon, USA · Miocene reconstruction',
+    subtitle: 'Columbia River flood basalts · ~16 Ma',
+    note: 'Eastern fissures flood the basin and southwest Washington. Watch the Columbia cut its gorge, Ice Age floods uncover basalt and retreating glaciers reveal Puget Sound. Modern borders; relief exaggerated.',
+    platform: 120, seaLevel: 0, water: true, relief: 700,
+    snow: 0, veg: 0, sand: 0,
+    fogColor: '#b6c9ce', fogDensity: .000009, ground: '#675640',
+    sky: { turbidity: 2.4, rayleigh: .9, mie: .003, mieG: .79 },
+    hdri: 'crisp', exposure: .86, sunElevation: 41, sunAzimuth: 220, hour: 15,
+  },
 ]
 
 export const ENV_BY_ID: Record<string, EnvironmentDef> = Object.fromEntries(

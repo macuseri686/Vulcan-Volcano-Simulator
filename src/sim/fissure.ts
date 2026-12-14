@@ -28,6 +28,7 @@ function axis(z:number) {
   }
   return floorAxis[floorAxis.length-1][1]
 }
+export { axis as riftValleyAxis }
 
 // UCERF3 UCF_32: (-120.560890,36.002647) to (-120.300046,35.751982).
 // Project longitude at Parkfield latitude; world +z points south. Translate
@@ -153,6 +154,7 @@ export function riftBlock(x:number,z:number,site?:string) {
 }
 
 export function fissureHeight(x:number,z:number,p:number,site?:string) {
+  if(site==='columbia') return 0 // Regional sheets replace the local rift model.
   const graben=riftBlock(x,z,site)*smoothstep(.015,.24,p)
   const section=fissureSection(x,z,site)
   return graben+(section ? riftRelief(section,p) : 0)

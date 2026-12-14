@@ -2,6 +2,7 @@ import { GLSL_NOISE } from '../lib/noise'
 import { OCEAN_WAVES_GLSL } from './oceanWaves'
 import { TSUNAMI_PROFILE } from '../sim/tsunamiProfile'
 import { foamSpan } from './hydrothermal'
+import { PUGET_GLSL } from './puget'
 
 const COMMON = /* glsl */ `
   uniform float uTime, uExtent, uMaskTexel;
@@ -9,11 +10,23 @@ const COMMON = /* glsl */ `
   uniform vec2 uWind;
   uniform vec4 uWave;
   uniform float uSkyWeather;
+  uniform float uRegional,uRegionalTime;
+  uniform sampler2D tRegionalCoast;
+  ${PUGET_GLSL}
   ${GLSL_NOISE}
   ${OCEAN_WAVES_GLSL}
   vec4 shoreField(vec2 world) {
     vec2 uv = (world / (uExtent * 2.0) + 0.5) * (1.0-uMaskTexel) + uMaskTexel*0.5;
-    return texture2D(tMask, clamp(uv, uMaskTexel*0.5, 1.0-uMaskTexel*0.5));
+    vec4 field=texture2D(tMask, clamp(uv, uMaskTexel*0.5, 1.0-uMaskTexel*0.5));
+    // The moving ice and shore occlude this sea-level surface by depth.
+    // Leave a small underlap at narrow passages between survey samples.
+    if(uRegional>.5 && uRegionalTime>.62 && inSalishSea(world)){
+      float inlet=1.-texture2D(tRegionalCoast,world/56000.+.5).g;
+      float uncover=smoothstep(.62,.72,uRegionalTime);
+      float basin=(13.+inlet*112.)*uncover;
+      if(field.r<basin)field=vec4(basin,0.,0.,basin*3.);
+    }
+    return field;
   }
 `
 
@@ -202,9 +215,22 @@ export const OCEAN_FRAGMENT = /* glsl */ `
     vec3 foamColor = mix(crestColor,surfColor,
       clamp((shoreFoam+contact+crestLip*.65+froth)/max(1e-3,foam),0.0,1.0));
     col = mix(col,foamColor,foam);
+    if(uRegional>.5 && uRegionalTime>.62 && inSalishSea(w)){
+      // Juan de Fuca clears before Admiralty Inlet. Pale glacial lakes
+      // give way to marine water moving from the strait into the Sound.
+      float south=smoothstep(-9000.,-2400.,w.y);
+      float arrival=mix(.735,.893+.059*south,smoothstep(-11700.,-9250.,w.x)*smoothstep(-10300.,-8680.,w.y));
+      float fresh=1.-smoothstep(arrival,arrival+.038,uRegionalTime);
+      col=mix(col,vec3(.14,.39,.4)*(.06+.94*uDaylight)*(.74+.43*turbulence),fresh*.62*smoothstep(-15800.,-13700.,w.x));
+      float boundary=texture2D(tRegionalCoast,w/56000.+.5).r*8.23;
+      float width=clamp(length(fwidth(w))*.031,.87,2.3);
+      col+=vec3(.66,.53,.32)*(1.-smoothstep(.36*width,width,boundary))*smoothstep(4200.,16500.,camDist);
+    }
     float fog = 1.0-exp(-camDist*camDist*uFogDensity*uFogDensity);
+    if(uRegional>.5)fog=max(fog,smoothstep(34600.,43500.,length(w)));
     col = mix(col,uFog,clamp(fog,0.0,1.0));
     float opacity = 1.0-exp(-depth*0.13);
+    if(uRegional>.5)opacity=max(opacity,smoothstep(35200.,37500.,length(w)));
     opacity = max(opacity,foam*0.92);
     // Avoid an opaque sheet popping across the near plane on surfacing.
     opacity *= smoothstep(0.,6.,uCameraHeight);

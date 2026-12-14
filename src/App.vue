@@ -336,8 +336,14 @@ onBeforeUnmount(() => {
 
       <div class="viewport-overlay">
         <div class="scene-heading">
-          <h2>{{ typeNow().name }}</h2>
-          <p>{{ envNow().name }}<span>·</span>{{ state.derived.style }}</p>
+          <template v-if="state.envId==='columbia'">
+            <h2>Columbia River</h2>
+            <p>Miocene to present<span>·</span>Modern borders</p>
+          </template>
+          <template v-else>
+            <h2>{{ typeNow().name }}</h2>
+            <p>{{ envNow().name }}<span>·</span>{{ state.derived.style }}</p>
+          </template>
         </div>
         <transition name="fade">
           <div v-if="state.booted && hint" class="stage-hint">

@@ -213,6 +213,19 @@ function edgeProcAt(env: EnvironmentDef, rv: number, x: number, z: number, outer
  * continuous even when the two datasets disagree on absolute elevation.
  */
 export function baseHeight(env: EnvironmentDef, x: number, z: number, rv: number) {
+  if(env.id==='columbia'){
+    const regional=demHeightClamped(env.id,x,z)
+    if(regional!==null){
+      // Never stretch the final DEM row into long parallel ridges.
+      // Only the northern half of the wider tile extends the survey.
+      const north=1-smoothstep(-6000,0,z)
+      const edge=smoothstep(24000+8100*north,27950+7000*north,Math.max(Math.abs(x),Math.abs(z)))
+      if(!edge)return regional
+      const hills=fbm2(x*.00043,z*.00043,4,2,.48,37)
+      const land=smoothstep(-15500,-13000,x+z*.07+hills*900)
+      return regional*(1-edge)+edge*(-300+land*(610+280*hills))
+    }
+  }
   const proc = proceduralBase(env, x, z, rv)
   const span = demSpan(env.id)
   if (!span) return proc

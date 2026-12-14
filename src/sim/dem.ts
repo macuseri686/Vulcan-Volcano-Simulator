@@ -307,7 +307,7 @@ async function loadOne(id: string) {
  * Fetch every site. A missing tile is not fatal: that environment simply
  * falls back to the procedural landform.
  */
-export async function loadDems(ids: readonly string[] = DEM_IDS) {
+export async function loadDems(ids: readonly string[] = [...DEM_IDS,'columbia']) {
   await Promise.all(
     ids.map(async (id) => {
       try {

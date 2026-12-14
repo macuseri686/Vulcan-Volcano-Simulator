@@ -82,8 +82,25 @@ export const FORMATION_STAGES: Record<VolcanoKind, FormationStage[]> = {
   ],
 }
 
-export function formationStage(kind: VolcanoKind, progress: number) {
-  const stages = FORMATION_STAGES[kind]
+const columbiaStages=[
+  {start:0,label:'Miocene · Eastern fissures open',explanation:'A regional reconstruction at about 16 million years ago. Long northwest-trending dikes feed surface vents in the Washington–Oregon–Idaho border region.'},
+  {start:.055,label:'Imnaha · Early basalt sheets',explanation:'Early floods fill low ground around the eastern vents. Each animated pulse represents multiple eruptions separated by quiet intervals.'},
+  {start:.234,label:'Grande Ronde · Basin flooding',explanation:'The main phase: overlapping sheets fed by the Chief Joseph dike swarm build a broad basalt plateau.'},
+  {start:.44,label:'Across the ancestral Cascades',explanation:'Large flows escape westward through a broad lowland in the Miocene volcanic arc, before the modern gorge formed.'},
+  {start:.56,label:'SW Washington · Pacific coast',explanation:'Lava spreads through the Portland Basin and lower Columbia lowlands. Some flows cross the Coast Range to the Pacific.'},
+  {start:.727,label:'Wanapum · Renewed flooding',explanation:'Younger flows cover parts of the earlier plateau and follow westward lowlands again. Individual flow boundaries are approximate.'},
+  {start:.935,label:'Cooling · Layered basalt',explanation:'The dark deposits show a generalized cumulative footprint based on USGS mapping. This time-lapse compresses many separate floods.'},
+].map(stage=>({...stage,start:stage.start*2/3})).concat([
+  {start:2/3,label:'Sediment blankets the basalt',explanation:'Rivers deposit sand and gravel. Fine windblown silt accumulates as loess across much of the plateau, burying older flows.'},
+  {start:.72,label:'Uplift · Columbia cuts its gorge',explanation:'As the Cascades rise, the Columbia cuts down through rock over millions of years. Erosion reveals stacked basalt flows.'},
+  {start:.77,label:'Ice Age · Glaciers advance',explanation:'Mountain glaciers expand. Lobes of the Cordilleran ice sheet push south into the Puget Lowland and the Okanogan Valley.'},
+  {start:.811,label:'Puget lobe · Carving the Sound',explanation:'Ice advances between the Olympics and Cascades. Repeated glaciations and meltwater beneath the ice deepen troughs in the soft sediment of the Puget Lowland.'},
+  {start:.85,label:'Missoula floods · Scablands',explanation:'Repeated failures of the ice dam holding glacial Lake Missoula send floods across eastern Washington. Water strips soil, scours basalt and widens the existing gorge.'},
+  {start:.915,label:'Ice retreats · Glacial lakes',explanation:'The Juan de Fuca lobe retreats first. As the Puget lobe pulls north, lakes Russell and Bretz successively occupy the newly exposed basins.'},
+  {start:.963,label:'Puget Sound · Pacific returns',explanation:'Admiralty Inlet opens and seawater enters the glacial troughs through the Strait of Juan de Fuca. To the east, the receding floods leave basalt channels and cliffs exposed.'},
+])
+export function formationStage(kind: VolcanoKind, progress: number, site?:string) {
+  const stages = site==='columbia' ? columbiaStages : FORMATION_STAGES[kind]
   return [...stages].reverse().find(stage => progress >= stage.start) ?? stages[0]
 }
 

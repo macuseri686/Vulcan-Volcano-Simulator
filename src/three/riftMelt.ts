@@ -3,14 +3,16 @@ import { smoothstep } from '../lib/noise'
 import { fissures, fissureTrace, fissureSection } from '../sim/fissure'
 import { lavaVertex, lavaFragment } from './lavaSurface'
 import type { Terrain } from './terrain'
+import type { RegionalVent } from './columbia'
 
 /** A free surface inside the slot. A row starts below the floor and rises
  * toward the lower lip before the channel spills. The terrain clips its sides. */
 export class RiftMelt {
   private readonly rows: {x:number,z:number,start:number,end:number}[]=[]
+  private readonly strips:{first:number;end:number}[]=[]
   readonly mesh:THREE.Mesh<THREE.BufferGeometry,THREE.ShaderMaterial>
 
-  constructor(private terrain:Terrain) {
+  constructor(private terrain:Pick<Terrain,'renderedHeight'>) {
     const positions:number[]=[],uv:number[]=[],indices:number[]=[]
     for (const s of fissures) {
       const first=this.rows.length
@@ -27,6 +29,7 @@ export class RiftMelt {
           uv.push(j/8,.5)
         }
       }
+      this.strips.push({first,end:this.rows.length})
     }
     const geo=new THREE.BufferGeometry()
     const count=positions.length/3
@@ -46,6 +49,7 @@ export class RiftMelt {
   }
 
   update(p:number,time:number,site?:string) {
+    this.mesh.geometry.setDrawRange(0,Infinity)
     const pos=this.mesh.geometry.attributes.position
     this.mesh.material.uniforms.uTime.value=time
     let active=false
@@ -65,11 +69,45 @@ export class RiftMelt {
       }
       for (let j=0;j<=8;j++) {
         const drop=Math.pow((j-4)/4,6)*32
-        pos.setXY(i*9+j,x+(j-4)*15,fill>0 && start>0 ? floor-5+(lip-floor+6)*fill-drop : floor-100)
+        pos.setXYZ(i*9+j,x+(j-4)*15,fill>0 && start>0 ? floor-5+(lip-floor+6)*fill-drop : floor-100,z)
       }
     })
     pos.needsUpdate=true
     this.mesh.visible=active
+  }
+
+  /** Each stepped rupture owns a disjoint strip. Never interpolate across
+   * intact bridges or connect a dry branch to the molten curtain. */
+  updateRegional(vents:RegionalVent[],time:number,rate:number){
+    this.mesh.visible=vents.length>=2 && rate>0
+    if(!this.mesh.visible)return
+    const geometry=this.mesh.geometry,pos=geometry.attributes.position
+    this.mesh.material.uniforms.uTime.value=time
+    geometry.setDrawRange(0,geometry.index!.count)
+    let cursor=0
+    for(let segment=0;segment<this.strips.length;segment++){
+      const {first,end}=this.strips[segment]
+      const start=cursor
+      while(cursor<vents.length && vents[cursor].segment===segment)cursor++
+      const last=cursor-start-1
+      if(last<1){
+        pos.array.fill(0,first*27,end*27)
+        continue
+      }
+      for(let i=first;i<end;i++){
+        const t=(i-first)/(end-first-1),q=t*last,k=Math.min(last-1,Math.floor(q))
+        const a=vents[start+k],b=vents[start+k+1],f=q-k
+        const z=a.z+(b.z-a.z)*f,x=a.x+(b.x-a.x)*f
+        const taper=smoothstep(0,.12,Math.min(t,1-t))
+        const width=(37+7*Math.sin(z*.023)+5*Math.sin(z*.078))*taper
+        const lip=a.y+(b.y-a.y)*f+11*rate-13*(1-rate)-22*(1-taper)
+        for(let j=0;j<=8;j++){
+          const side=(j-4)/4
+          pos.setXYZ(i*9+j,x+side*width,lip-39*side**4,z)
+        }
+      }
+    }
+    pos.needsUpdate=true
   }
 
   dispose() {

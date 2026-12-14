@@ -585,7 +585,7 @@ export class LavaSystem {
     // Show the main flows as soon as they are built. Mud routing follows long
     // drainage valleys and takes noticeably longer to prepare; the eruption
     // must not stay bare while the lahars finish.
-    this.contactSteam.build(contacts)
+    this.contactSteam.build(contacts,env.snow>0)
     this.setReveal(0)
     this.setHeat(0)
     this.built = true
@@ -1001,6 +1001,18 @@ export class LavaSystem {
       const last = Math.floor(local * (flow.points.length - 1))
       while (flow.cursor <= last) {
         const p = flow.points[flow.cursor++]
+        if(this.terrain && this.heat>.25 && flow.cursor%2===0){
+          const snow=this.terrain.snowReserve(p.x,p.z)
+          const icy=snow>.14 && Math.hypot(p.x,p.z)>this.craterRadius*1.9
+          const wet=this.scour.some(path=>{
+            for(let i=path.cursor-1;i>=0;i--){
+              if(this.lahar.uniforms.uTime.value-path.start-path.arrival[i]>7) break
+              if(path.points[i].distanceTo(p)<path.radius[i]*.6+flow.width*.42) return true
+            }
+            return false
+          })
+          if(icy || wet) this.contactSteam.burst(p.x,p.y+8,p.z)
+        }
         this.terrain?.meltSnowAlongLava(p.x, p.z, Math.max(120, flow.width * 1.3))
       }
     }
@@ -1052,6 +1064,12 @@ export class LavaSystem {
       while(path.cursor<path.points.length &&
         this.lahar.uniforms.uTime.value>=path.start+path.arrival[path.cursor]){
         const i=path.cursor++,p=path.points[i]
+        if(this.heat>.25 && this.thermalRoutes.some(flow=>{
+          for(let j=0;j<flow.cursor;j++){
+            if(flow.points[j].distanceTo(p)<flow.width*.48) return true
+          }
+          return false
+        })) this.contactSteam.burst(p.x,p.y+8,p.z)
         if(p.y>this.lahar.uniforms.uSnowLine.value-480)
           this.terrain?.meltSnowAlongLava(p.x,p.z,path.radius[i])
       }

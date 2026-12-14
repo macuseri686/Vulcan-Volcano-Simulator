@@ -58,6 +58,23 @@ function again() {
 
         <div class="report-rule"></div>
 
+        <section v-if="state.envId==='columbia'" class="report-grid">
+          <div class="report-block">
+            <h3>Source</h3>
+            <p class="report-big">Chief Joseph dike swarm</p>
+            <p class="report-muted">Fissures near the Washington–Oregon–Idaho border fed successive sheets of basalt.</p>
+          </div>
+          <div class="report-block">
+            <h3>Western reach</h3>
+            <p class="report-big">Pacific coast</p>
+            <p class="report-muted">Large flows crossed the ancestral Cascades, spread through southwest Washington and reached the Pacific shelf.</p>
+          </div>
+          <div class="report-block">
+            <h3>Exposed basalt</h3>
+            <p class="report-muted">Sediment buried many flows. The Columbia cut into the rising Cascades, then Ice Age floods stripped soil from the plateau and widened the gorge. Erupt replays a basalt pulse over the later landscape.</p>
+          </div>
+        </section>
+        <template v-else>
         <section class="report-grid">
           <div class="report-block">
             <h3>Volcano</h3>
@@ -111,6 +128,7 @@ function again() {
           </div>
         </section>
 
+        </template>
         <div class="report-foot">
           <span>Illustrative simulation · not for operational use</span>
         </div>

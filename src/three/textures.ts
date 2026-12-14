@@ -369,6 +369,10 @@ export class AssetLibrary {
   manifest: Manifest | null = null
   puff!: THREE.Texture
   crust!: THREE.Texture
+  columbia!: THREE.Texture
+  iceHistory!: THREE.Texture
+  geography!: THREE.Texture
+  fractures!: THREE.Texture
   waterNormal!: THREE.Texture
   cloud!: THREE.Texture
   cloudField!: THREE.Texture
@@ -385,6 +389,24 @@ export class AssetLibrary {
   async init() {
     this.puff = makePuffTexture()
     this.crust = makeCrustTexture()
+    const regionalField=(name:string)=>new THREE.TextureLoader().load(
+      `${import.meta.env.BASE_URL}assets/dem/columbia-${name}.png`,texture=>{
+        const canvas=document.createElement('canvas')
+        canvas.width=texture.image.width
+        canvas.height=texture.image.height
+        const ctx=canvas.getContext('2d')!
+        ctx.drawImage(texture.image,0,0)
+        texture.userData.pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data
+      })
+    this.columbia=regionalField('flows')
+    this.iceHistory=regionalField('ice')
+    this.geography=regionalField('geography')
+    this.fractures=regionalField('cracks')
+    for(const field of [this.columbia,this.geography,this.fractures,this.iceHistory]){
+      field.flipY=false
+      field.generateMipmaps=false
+      field.minFilter=THREE.LinearFilter
+    }
     this.waterNormal = makeWaterNormal()
     this.cloud = makeCloudTexture()
     this.cloudField = makeCloudField()
@@ -479,7 +501,7 @@ export class AssetLibrary {
         if (texture) textures.add(texture)
       }
     }
-    for (const texture of [this.puff, this.crust, this.waterNormal, this.cloud, this.cloudField]) {
+    for (const texture of [this.puff, this.crust, this.columbia, this.geography, this.fractures, this.iceHistory, this.waterNormal, this.cloud, this.cloudField]) {
       if (texture) textures.add(texture)
     }
     for (const texture of textures) texture.dispose()

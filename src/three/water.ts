@@ -50,6 +50,9 @@ export class Water {
       tMask: { value: this.mask },
       tBubbles: { value: this.gas.foam },
       uExtent: { value: MASK_EXTENT },
+      uRegional: { value: 0 },
+      uRegionalTime: { value: 0 },
+      tRegionalCoast: { value: null },
       uMaskTexel: { value: 1 / MASK_N },
       uWind: { value: new THREE.Vector2(1,0.3) },
       uWave: { value: new THREE.Vector4(0,0,-1,0) },
@@ -90,6 +93,8 @@ export class Water {
   }
 
   setEnvironment(env: EnvironmentDef, rebuildMask = true) {
+    this.uniforms.uRegional.value=env.id==='columbia' ? 1 : 0
+    this.uniforms.tRegionalCoast.value=env.id==='columbia' ? this.terrain.regionalCoast : null
     this.gas.reset()
     this.mesh.visible = env.water
     this.mesh.position.y = env.seaLevel
@@ -151,6 +156,7 @@ export class Water {
 
   update(time: number, sunDir: THREE.Vector3, sunColor: THREE.Color, camera: THREE.Camera, wind?: THREE.Vector2) {
     this.uniforms.uTime.value = time
+    this.uniforms.uRegionalTime.value=Math.max(0,this.terrain.progressValue*3-2)
     this.uniforms.uSunDir.value.copy(sunDir)
     this.uniforms.uSunColor.value.copy(sunColor)
     this.uniforms.uCam.value.copy(camera.position)

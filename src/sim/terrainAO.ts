@@ -7,6 +7,7 @@ export function terrainAO(id:string) { return maps.get(id) }
 
 export async function loadTerrainAO() {
   await Promise.all(ENVIRONMENTS.map(async ({id})=>{
+    if(id==='columbia')return // Regional relief changes with the geological clock.
     try {
       const response=await fetch(`${import.meta.env.BASE_URL}assets/ao/${id}.bin`)
       if (!response.ok) throw new Error(response.statusText)

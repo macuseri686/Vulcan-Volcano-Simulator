@@ -36,6 +36,7 @@ import { TERRAIN_RINGS as RINGS, TERRAIN_SEGMENTS as SEGMENTS, terrainRingRadius
 import { COAST_BAND, COAST_RADIUS, coastalSurfaceHeight } from '../sim/coastalSurface'
 import { GLSL_LAND_NOISE } from '../lib/noise'
 import { BEACH_BLEND_GLSL } from './beachBlend'
+import { COLUMBIA_CLOCK, COLUMBIA_RELIEF, COLUMBIA_SURFACE, regionalHeight } from './columbia'
 
 const VERT_COUNT = (RINGS + 1) * SEGMENTS
 const UV_SCALE = 1150
@@ -75,6 +76,15 @@ export class Terrain {
     return this.ventHeights??this.forestSurfaceTexture
   }
   private shader: any = null
+  private floodMap?:THREE.Texture
+  private geography?:THREE.Texture
+  get regionalCoast(){return this.geography}
+  private fractures?:THREE.Texture
+  private iceHistory?:THREE.Texture
+  private regionalDeposit={value:0}
+  private riftClock={value:-1}
+  private regionalSite={value:0}
+  private formationClock={value:0}
   private coverMask = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat)
   private coastReady = false
   private coastDepth: THREE.MeshDepthMaterial | null = null
@@ -226,6 +236,10 @@ export class Terrain {
       return
     }
     const tex = assets.textures
+    this.floodMap=assets.columbia
+    this.geography=assets.geography
+    this.fractures=assets.fractures
+    this.iceHistory=assets.iceHistory
     // Keep the aerial detail texture available for the offline fallback.
     // The terrain surface uses the cooled-basalt photogrammetry set, sampled
     // triplanar at multiple world scales rather than stretched over walls.
@@ -252,13 +266,16 @@ export class Terrain {
       shader.uniforms.tGrass = { value: tex.grass.albedo }
       shader.uniforms.tForestFloor = { value: tex.forest.albedo }
       shader.uniforms.tForestNormal = { value: tex.forest.normal }
-      shader.uniforms.tCoverMask = { value: this.coverMask }
+      shader.uniforms.tCoverMask = { value: this.env?.id==='columbia' ? this.geography : this.coverMask }
       Object.assign(shader.uniforms,this.light.uniforms)
       shader.uniforms.uCoverSpan = { value: this.coverSpan }
       shader.uniforms.uCoverTexel = { value: new THREE.Vector2(1 / this.coverMask.image.width, 1 / this.coverMask.image.height) }
-      shader.uniforms.tLavaFootprint = { value: this.lavaFootprint.texture }
+      shader.uniforms.uColumbia=this.regionalSite
+      shader.uniforms.tIceHistory={value:this.iceHistory}
+      shader.uniforms.tLavaFootprint = { value: this.env?.id==='columbia' ? this.floodMap : this.lavaFootprint.texture }
       shader.uniforms.uLavaFootprintSpan = { value: this.lavaFootprint.half * 2 }
-      shader.uniforms.tLavaHeatMap = { value: this.lavaHeatMap.texture }
+      shader.uniforms.tLavaHeatMap = { value: this.env?.id==='columbia' ? this.fractures : this.lavaHeatMap.texture }
+      shader.uniforms.uRegionalDeposit=this.regionalDeposit
       shader.uniforms.uLavaHeatSpan = { value: this.lavaHeatMap.half * 2 }
       shader.uniforms.uLavaHeatStrength = { value: this.flowHeat }
       shader.uniforms.uHasCover = { value: this.hasCoverMask ? 1 : 0 }
@@ -273,8 +290,8 @@ export class Terrain {
       shader.uniforms.tMacro = { value: tex.detail.albedo }
       shader.uniforms.uAsh = { value: 0 }
       shader.uniforms.uHeat = { value: 0 }
-      shader.uniforms.uFormation = { value: this.progress }
-      shader.uniforms.uRiftTime = { value: -1 }
+      shader.uniforms.uFormation = this.formationClock
+      shader.uniforms.uRiftTime = this.riftClock
       shader.uniforms.uCalderaCrater = { value: this.type?.id==='caldera' ? this.type.profile.crater : 0 }
       shader.uniforms.uVentRadius = { value: (this.type?.profile.crater ?? 470) / 1000 }
       shader.uniforms.uSnowLine = { value: this.params?.snowLine ?? 2800 }
@@ -289,6 +306,12 @@ export class Terrain {
           '#include <common>',
           `#include <common>
           ${TERRAIN_LIGHT_GLSL}
+          ${COLUMBIA_CLOCK}
+          uniform sampler2D tIceHistory;
+          varying float vSheet;
+          uniform sampler2D tCoverMask;
+          uniform sampler2D tLavaFootprint;
+          uniform float uFormation;
           varying vec2 vSiteLight;
           attribute vec4 aSplat;
           attribute float aBaseHeight;
@@ -323,6 +346,8 @@ export class Terrain {
         .replace(
           '#include <begin_vertex>',
           `#include <begin_vertex>
+          ${COLUMBIA_RELIEF}
+          vSheet=regionalIce;
           vEdificeHeight = abs(position.y-aBaseHeight);
           vSiteLight = terrainLight(position);
           vVentDepth = aVentDepth;
@@ -334,8 +359,11 @@ export class Terrain {
           vForest = aForest;
            vIce = aIce;
            vCoast = aCoast;
-          vElev = position.y;
-          vTerrainPos = position;
+          // Shore patches were cut from the original survey. Incision must
+          // never discard inland triangles that drop through the coastal band.
+          if(uColumbia>.5 && aCoast.x<.5)vCoast.y=position.y;
+          vElev = transformed.y;
+          vTerrainPos = transformed;
           vTerrainNormal = normalize(objectNormal);`,
         )
 
@@ -348,6 +376,7 @@ export class Terrain {
           varying float vShelter;
           varying float vForest;
           varying vec2 vIce;
+          varying float vSheet;
           varying vec2 vCoast;
           varying float vSlope;
           varying float vElev;
@@ -367,7 +396,7 @@ export class Terrain {
           uniform vec2 uCoverTexel;
           uniform sampler2D tLavaFootprint;
           uniform float uLavaFootprintSpan;
-          uniform sampler2D tLavaHeatMap;
+          ${COLUMBIA_CLOCK}
           uniform float uLavaHeatSpan;
           uniform float uLavaHeatStrength;
           uniform float uHasCover;
@@ -384,7 +413,6 @@ export class Terrain {
           uniform float uAsh;
           uniform float uHeat;
           uniform float uFormation;
-          uniform float uRiftTime;
           varying float vBreakTime;
           varying vec4 vRift;
           uniform float uCalderaCrater;
@@ -458,7 +486,7 @@ export class Terrain {
           // Replace the coarse mesh in a bounded coastal band, not another
           // raised decorative strip laid over its straight triangle edges.
           if (uCoastReady > 0.5 && length(vTerrainPos.xz) < ${COAST_RADIUS.toFixed(1)}) {
-            float reference = vCoast.x > 0.5 ? vCoast.y : vElev;
+            float reference = vCoast.x > 0.5 || uColumbia>.5 ? vCoast.y : vElev;
             bool inCoast = abs(reference - uSeaLevel) < ${COAST_BAND.toFixed(1)};
             if ((vCoast.x < 0.5 && inCoast) || (vCoast.x > 0.5 && !inCoast)) discard;
           }
@@ -595,7 +623,7 @@ export class Terrain {
           pack *= (1.0 - snowMelt) * (1.0 - hotMouth);
           pack = clamp(pack, 0.0, 0.96);
           vec2 meltUv=vTerrainPos.xz/uLavaHeatSpan;
-          float flowMelt=texture2D(tLavaHeatMap,clamp(meltUv+.5,0.0,1.0)).r*
+          float flowMelt=uColumbia>.5 ? 0. : texture2D(tLavaHeatMap,clamp(meltUv+.5,0.0,1.0)).r*
             (1.-smoothstep(.47,.5,max(abs(meltUv.x),abs(meltUv.y))));
           // A cut through the pack doesn't close as soon as the lava cools.
           float thaw=flowMelt*(.76+.24*clamp(uLavaHeatStrength,0.,1.));
@@ -645,7 +673,12 @@ export class Terrain {
           vec2 lavaUv=vTerrainPos.xz/uLavaFootprintSpan+.5;
           float lavaInside=step(0.0,lavaUv.x)*step(lavaUv.x,1.0)*
             step(0.0,lavaUv.y)*step(lavaUv.y,1.0);
-          float lavaStone=texture2D(tLavaFootprint,clamp(lavaUv,0.0,1.0)).r*lavaInside;
+          vec3 floodField=texture2D(tLavaFootprint,clamp(lavaUv,0.0,1.0)).rgb;
+          float lavaStone=floodField.r*lavaInside;
+          if(uColumbia>.5){
+            vec3 ages=floodAges(floodField,basaltTime(uFormation));
+            lavaStone=smoothstep(0.,.006,max(ages.x,max(ages.y,ages.z)));
+          }
           // Basalt is permanent substrate, not a permanent ban on snow.
           w=lavaStoneSubstrate(w,lavaStone);
           sandW*=1.0-lavaStone;
@@ -852,6 +885,7 @@ export class Terrain {
             float lee=smoothstep(.0,.46,flatLight-aspect);
             col*=1.-lee*.28;
           #endif
+          ${COLUMBIA_SURFACE}
           diffuseColor.rgb = col * (1.0-.96*throat);
           // Emission lies on the cut itself, beneath the spatter jets.
           float clock = uRiftTime<0.0 ? uFormation : uRiftTime;
@@ -896,6 +930,12 @@ export class Terrain {
               rockN = normalize(mix(rockN, bumpWorld, lavaRelief * 0.24));
             }
             float exposedRock = clamp(w.x + w.y * 0.35, 0.0, 1.0);
+            if(uColumbia>.5){
+              exposedRock=max(exposedRock,smoothstep(280.,700.,vElev));
+              vec3 face=cross(dFdx(vTerrainPos),dFdy(vTerrainPos));
+              face/=max(length(face),.0001);
+              geometric=normalize(mix(geometric,face,.48*smoothstep(.68,.83,uFormation)));
+            }
             normal = normalize(mat3(viewMatrix) * normalize(mix(geometric, rockN, exposedRock)));
             float sandRelief = max(beach,sandW) * (1.0-smoothstep(350.0,1500.0,groundDistance));
             if(sandRelief>.01) {
@@ -937,6 +977,13 @@ export class Terrain {
           ),
         )
         .replace(
+          '#include <fog_fragment>',
+          `#include <fog_fragment>
+          #ifdef USE_FOG
+            if(uColumbia>.5)gl_FragColor.rgb=mix(gl_FragColor.rgb,fogColor,smoothstep(34600.,43500.,length(vTerrainPos.xz)));
+          #endif`,
+        )
+        .replace(
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
           // Snow and ice carry a sheen; bare rock stays matte. One material,
@@ -955,9 +1002,27 @@ export class Terrain {
     this.coastDepth.onBeforeCompile = shader => {
       shader.uniforms.uCoastReady = this.coastReadyUniform
       shader.uniforms.uCoastSea = this.coastSeaUniform
+      // Match the incised ground in the directional shadow pass. An
+      // undisplaced depth pass leaves straight dark cuts across the river.
+      const terrain=this
+      Object.assign(shader.uniforms,{
+        uColumbia:this.regionalSite, uRegionalDeposit:this.regionalDeposit,
+        tIceHistory:{value:this.iceHistory},
+        uFormation:this.formationClock, uRiftTime:this.riftClock,
+        tCoverMask:{get value(){return terrain.regionalSite.value ? terrain.geography : null}},
+        tLavaFootprint:{get value(){return terrain.regionalSite.value ? terrain.floodMap : null}},
+        tLavaHeatMap:{get value(){return terrain.regionalSite.value ? terrain.fractures : null}},
+      })
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nattribute vec2 aCoast;\nvarying vec4 vCoastDepth;')
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvCoastDepth=vec4(position.xz,aCoast.x,aCoast.x>.5?aCoast.y:position.y);')
+        .replace('#include <common>', `#include <common>
+          ${COLUMBIA_CLOCK}
+          uniform sampler2D tCoverMask,tLavaFootprint,tIceHistory;
+          uniform float uFormation;
+          attribute vec2 aCoast;
+          varying vec4 vCoastDepth;`)
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          ${COLUMBIA_RELIEF}
+          vCoastDepth=vec4(position.xz,aCoast.x,aCoast.x>.5?aCoast.y:position.y);`)
       shader.fragmentShader = shader.fragmentShader
         .replace('#include <common>', '#include <common>\nvarying vec4 vCoastDepth;\nuniform float uCoastReady,uCoastSea;')
         .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
@@ -989,7 +1054,16 @@ export class Terrain {
     this.light.setSite(env.id)
     this.setCoastReady(false)
     this.lavaRock.fill(0)
-    this.lavaFootprint.clear(type.profile.radius * (type.id === 'fissure' ? 2 : 1.1))
+    const regional=env.id==='columbia'
+    this.regionalSite.value=regional ? 1 : 0
+    this.formationClock.value=0
+    this.regionalDeposit.value=0
+    this.riftClock.value=-1
+    this.lavaFootprint.clear(regional ? 28000 : type.profile.radius * (type.id === 'fissure' ? 2 : 1.1))
+    if(this.uniforms.uColumbia){
+      this.uniforms.tLavaFootprint.value=regional ? this.floodMap : this.lavaFootprint.texture
+      this.uniforms.tLavaHeatMap.value=regional ? this.fractures : this.lavaHeatMap.texture
+    }
     this.lavaHeatMap.clear(Math.min(WORLD_RADIUS,Math.max(7500,type.profile.radius*2.5)))
     if(this.uniforms.uLavaHeatSpan) this.uniforms.uLavaHeatSpan.value=this.lavaHeatMap.half*2
     this.setLavaHeat(0)
@@ -1034,7 +1108,7 @@ export class Terrain {
     if (this.uniforms.uSnowAmount) this.uniforms.uSnowAmount.value = env.snow
     if (this.uniforms.uMouthCleared) this.uniforms.uMouthCleared.value = 0
     if (this.uniforms.tCoverMask) {
-      this.uniforms.tCoverMask.value = this.coverMask
+      this.uniforms.tCoverMask.value = regional ? this.geography : this.coverMask
       this.uniforms.uCoverSpan.value = this.coverSpan
       this.uniforms.uCoverTexel.value.set(1 / this.coverMask.image.width, 1 / this.coverMask.image.height)
       this.uniforms.uHasCover.value = this.hasCoverMask ? 1 : 0
@@ -1086,8 +1160,8 @@ export class Terrain {
     const vents = this.geometry.getAttribute('aVentDepth') as THREE.BufferAttribute
     const rift = this.geometry.getAttribute('aRift') as THREE.BufferAttribute
     const breaks = this.geometry.getAttribute('aBreakTime') as THREE.BufferAttribute
-    this.riftSections=type.id==='fissure' ? new Array(VERT_COUNT) : undefined
-    this.riftBlockY=type.id==='fissure' ? new Float32Array(VERT_COUNT) : undefined
+    this.riftSections=type.id==='fissure' && !regional ? new Array(VERT_COUNT) : undefined
+    this.riftBlockY=type.id==='fissure' && !regional ? new Float32Array(VERT_COUNT) : undefined
     const corrections = new Float32Array(VERT_COUNT)
     for (let i = 0; i < VERT_COUNT; i++) {
       const x = this.xs[i]
@@ -1096,12 +1170,12 @@ export class Terrain {
       corrections[i] = summitGroundCorrection(env, type, x, z)
       vents.setX(i,type.id==='caldera' ? calderaVentDepth(type.profile.crater,x,z)
         : type.id==='submarine' ? -Math.max(0,submarineVent(x,z)) : 0)
-      const section=type.id==='fissure' ? fissureSection(x,z,env.id) : undefined
+      const section=this.riftSections ? fissureSection(x,z,env.id) : undefined
       if (this.riftSections && this.riftBlockY) {
         this.riftSections[i]=section
         this.riftBlockY[i]=riftBlock(x,z,env.id)
         this.volY[i]=this.riftBlockY[i]+(section ? riftRelief(section,1) : 0)
-      } else this.volY[i] = volcanoHeight(type, params, x, z, 1, rotation) + corrections[i]
+      } else this.volY[i] = regional ? 0 : volcanoHeight(type, params, x, z, 1, rotation) + corrections[i]
       breaks.setX(i,section?.onset??0)
       rift.setXYZW(i,section?.apron??0,section?.cut??0,section?.opening??0,section?.end??0)
       this.distK[i] = Math.hypot(x, z) / 1000
@@ -1120,7 +1194,7 @@ export class Terrain {
     // Skipping the rest cuts the keyframe cost by two thirds.
     const reach = rv * 1.5
     this.edifice = []
-    for (let i = 0; i < VERT_COUNT; i++) {
+    for (let i = 0; !regional && i < VERT_COUNT; i++) {
       if (type.id === 'fissure'
         ? Math.abs(this.zs[i])<3900 && Math.abs(this.xs[i])<(env.id==='fault' ? 3800 : 2100)
         : Math.hypot(this.xs[i], this.zs[i]) < reach) this.edifice.push(i)
@@ -1409,7 +1483,8 @@ export class Terrain {
   setProgress(p: number, sliceBudget = 0) {
     if (!this.built) return
     this.progress = p
-    if (this.uniforms.uFormation) this.uniforms.uFormation.value = clamp(p, 0, 1)
+    if (this.formationClock) this.formationClock.value = clamp(p, 0, 1)
+    if(this.env?.id==='columbia')return
     if (sliceBudget > 0) {
       this.progTarget = p
       if (!this.progSlicing) {
@@ -1493,6 +1568,10 @@ export class Terrain {
   }
 
   resetDeposits() {
+    if(this.env?.id==='columbia'){
+      this.regionalDeposit.value=0
+      this.riftClock.value=-1
+    }
     this.depositGrid = null
     this.lavaRock.fill(0)
     this.lavaFootprint.clear()
@@ -1976,7 +2055,8 @@ export class Terrain {
   }
 
   setRiftTime(p:number) {
-    if (this.uniforms.uRiftTime) this.uniforms.uRiftTime.value=p
+    this.riftClock.value=p
+    if(this.env?.id==='columbia' && p>=1)this.regionalDeposit.value=1
   }
 
   get progressValue() {
@@ -2143,7 +2223,12 @@ export class Terrain {
     const values = component < 0 ? this.positions : this.geometry.getAttribute('aSplat').array
     const stride = component < 0 ? 3 : 4
     const channel = component < 0 ? 1 : component
-    const value = (i: number) => component === 3 && this.lavaRock?.[i] ? 0 : values[i * stride + channel]
+    const regional=component<0 && this.progress>0 && this.env?.id==='columbia' &&
+      this.floodMap?.userData.pixels && this.geography?.userData.pixels
+    const value = (i: number) => regional
+      ? regionalHeight(this.xs[i],this.positions[i*3+1],this.zs[i],this.progress,this.floodMap!,this.geography!,
+          this.fractures,this.riftClock.value,this.regionalDeposit.value>0,this.iceHistory)
+      : component === 3 && this.lavaRock?.[i] ? 0 : values[i * stride + channel]
     if (radius < 0.001) return value(0)
     const ring = Math.max(1, Math.min(RINGS, Math.ceil(terrainRingIndex(radius))))
     const angle = (Math.atan2(z, x) + Math.PI * 2) % (Math.PI * 2)
