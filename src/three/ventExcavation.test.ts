@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it } from 'vitest'
-import { makeVentExcavation, STRATO_SPILL_ANGLES } from './ventExcavation'
+import { makeVentExcavation } from './ventExcavation'
 import { registerCraterSurvey, type CraterSurvey } from '../sim/craterSurvey'
 import { TYPE_BY_ID, typeDefaults } from '../sim/data'
 import { volcanoHeight } from '../sim/terrainMath'
@@ -9,7 +9,7 @@ import { findRimOutlets } from '../sim/outlets'
 afterEach(() => registerCraterSurvey(null))
 
 describe('breached crater excavation', () => {
-  it('rotates the excavation and all three spill cuts with the coastal mouth', () => {
+  it('rotates the collapsed basin with the coastal mouth', () => {
     const height = (x: number, z: number) => 1200 + 210 * Math.exp(-(x * x + z * z) / 90000) + z * 0.05
     const normal = makeVentExcavation(470, height)
     const turned = makeVentExcavation(470, (x, z) => height(-x, -z), Math.PI)
@@ -17,7 +17,7 @@ describe('breached crater excavation', () => {
       for (let z = -900; z <= 900; z += 90)
         expect(turned.depth(-x, -z)).toBeCloseTo(normal.depth(x, z), 5)
   })
-  it('opens three separate surveyed-crater spillways at the lowest lake level', () => {
+  it('retains a shallow irregular lake without cutting channels through the outer apron', () => {
     const metadata = JSON.parse(readFileSync(new URL('../../public/assets/dem/sthelens.json', import.meta.url), 'utf8'))
     const binary = readFileSync(new URL('../../public/assets/dem/sthelens.bin', import.meta.url))
     registerCraterSurvey({
@@ -27,15 +27,19 @@ describe('breached crater excavation', () => {
     const original = (x: number, z: number) => volcanoHeight(type, params, x, z)
     const cut = makeVentExcavation(type.profile.crater, original)
     const bed = (x: number, z: number) => original(x, z) - cut.depth(x, z)
-    const outlets = findRimOutlets(bed, type.profile.crater, 4, undefined, 0.48)
-    const level = Math.min(...outlets.map(o => o.elevation)) + 2
-    const active = outlets.filter(o => o.elevation <= level)
-    expect(active.length, JSON.stringify(outlets.map(o => ({
-      angle: o.angle * 180 / Math.PI, elevation: o.elevation,
-    })))).toBeGreaterThanOrEqual(3)
-    for (const angle of STRATO_SPILL_ANGLES)
-      expect(active.some(o => Math.abs(Math.atan2(Math.sin(o.angle - angle), Math.cos(o.angle - angle))) < 0.2)).toBe(true)
-    expect(level - bed(0, 0)).toBeLessThan(60)
+    const outlets = findRimOutlets(bed, type.profile.crater, 6, undefined, .25)
+    const level = outlets[0].elevation + 15
+    expect(level-bed(0,0)).toBeGreaterThan(0)
+    expect(level-bed(0,0)).toBeLessThan(75)
+    const radii=[]
+    for(let i=0;i<72;i++){
+      const dx=Math.cos(i*Math.PI/36),dz=Math.sin(i*Math.PI/36)
+      expect(cut.depth(850*dx,850*dz)).toBe(0)
+      let r=0
+      while(r<400 && bed(dx*r,dz*r)<level) r+=5
+      radii.push(r)
+    }
+    expect(Math.max(...radii)-Math.min(...radii)).toBeGreaterThan(100)
   })
   it('removes the dome into the north apron without boring through the surveyed headwall', () => {
     const r = 470

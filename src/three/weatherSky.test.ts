@@ -6,6 +6,24 @@ import { ENV_BY_ID } from '../sim/data'
 import type { AssetLibrary } from './textures'
 
 describe('storm sky and world cloud bank', () => {
+  it('keeps the shadow projection anchored during eruption dimming and sub-texel flight', () => {
+    const assets = { envMap: async () => null } as unknown as AssetLibrary
+    const sky = new SkyRig({} as THREE.WebGLRenderer, new THREE.Scene(), assets, ENV_BY_ID.mountain)
+    const camera=new THREE.PerspectiveCamera()
+    camera.position.set(1850,640,-1020)
+    sky.setHour(15)
+    sky.setShadowFocus(camera,600,1200)
+    const focus=sky.sun.target.position.clone()
+    sky.setEruptionDim(.65)
+    expect(sky.sun.target.position.equals(focus)).toBe(true)
+    const right=new THREE.Vector3().crossVectors(camera.up,sky.sunDir).normalize()
+    const texel=sky.sun.shadow.camera.right*2/sky.sun.shadow.mapSize.x
+    camera.position.x+=2.43
+    sky.setShadowFocus(camera,600,1200)
+    const shift=sky.sun.target.position.clone().sub(focus).dot(right)/texel
+    expect(shift).toBeCloseTo(Math.round(shift),8)
+    sky.dispose()
+  })
   it('fills the sky and adds a fixed-altitude low deck, independent of camera translation', () => {
     const assets = { cloudField: new THREE.Texture() } as AssetLibrary
     const clouds = new CloudDeck(assets), camera = new THREE.PerspectiveCamera()

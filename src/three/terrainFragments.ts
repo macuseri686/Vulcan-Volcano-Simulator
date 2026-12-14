@@ -13,6 +13,9 @@ export class TerrainFragments {
   private preparedRevision = -1
   private random = mulberry32(3019)
   private readonly material = new THREE.MeshStandardMaterial({ color: 0x554f49, roughness: 1 })
+  private readonly uploadOnly = new THREE.MeshBasicMaterial({visible:false})
+  private staged = 0
+  get warmupMaterial() { return this.material }
 
   constructor(private scene: THREE.Scene) {}
 
@@ -60,12 +63,27 @@ export class TerrainFragments {
     }
   }
 
+  /** Let Three upload new batches on their preparation frames. Invisible
+   * materials skip drawing, and no fragment casts a shadow until launch. */
+  stagePrepared() {
+    if (this.time>=0) return
+    while (this.staged<this.pieces.length) {
+      const mesh=this.pieces[this.staged++].mesh
+      mesh.material=this.uploadOnly
+      mesh.castShadow=mesh.frustumCulled=false
+      mesh.visible=true
+    }
+  }
+
   start(terrain: Terrain, damage: number) {
     // Normal scene playback prepares these over earlier frames. Keep the
     // synchronous path for standalone callers and diagnostic tools.
     if (this.preparedTerrain !== terrain || this.preparedDamage !== damage) this.prepare(terrain, damage)
     while (this.preparation) this.prepareStep()
-    for (const { mesh } of this.pieces) mesh.visible = true
+    for (const { mesh } of this.pieces) {
+      mesh.material=this.material
+      mesh.castShadow=mesh.frustumCulled=mesh.visible=true
+    }
     this.time = 0
   }
 
@@ -94,8 +112,9 @@ export class TerrainFragments {
       mesh.geometry.dispose()
     }
     this.pieces = []
+    this.staged = 0
     this.time = -1
   }
 
-  dispose() { this.stop(); this.material.dispose() }
+  dispose() { this.stop(); this.uploadOnly.dispose(); this.material.dispose() }
 }

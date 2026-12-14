@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { GLSL_NOISE, clamp, smoothstep } from '../lib/noise'
 import { rimRadius, tongues, tonguePoint } from '../sim/submarine'
 import { lakeSurfaceGeometry, lavaVertex, lavaFragment } from './lavaSurface'
+import { FOREST_GROUND_GLSL } from './forestGround'
 import type { Terrain } from './terrain'
 
 const rows=70, cols=11
@@ -21,7 +22,8 @@ export class PillowFlows {
   constructor() {
     const rim=Float32Array.from({length:96},(_,i)=>rimRadius(i*Math.PI/48))
     this.pool=new THREE.Mesh(lakeSurfaceGeometry(rim),new THREE.ShaderMaterial({
-      vertexShader:lavaVertex,fragmentShader:lavaFragment,
+      vertexShader:lavaVertex,fragmentShader:lavaFragment.replace('vec3 p = (vSurface - drift) * 0.055;',
+        'vec3 p = (vec3(vSurface.x,0.,vSurface.z)-drift)*.055;'),
       uniforms:{...THREE.UniformsLib.fog,uTime:{value:0},uLake:{value:1},uSeed:{value:2},
         uHeat:{value:1},uRadiance:{value:1},uTemperature:{value:1130},uDaylight:{value:1},
         uReveal:{value:1},uBasaltField:{value:1},uWaterline:{value:-1e6}},
@@ -30,8 +32,27 @@ export class PillowFlows {
     this.pool.visible=false
     const geometry=new THREE.BufferGeometry()
     const n=tongues.length*rows*cols
-    geometry.setAttribute('position',new THREE.BufferAttribute(new Float32Array(n*3),3).setUsage(THREE.DynamicDrawUsage))
-    geometry.setAttribute('aSkin',new THREE.BufferAttribute(new Float32Array(n*2),2))
+    // Bake the footprint and inflation profile once. The vertex shader
+    // samples the same live ground texture as the exposed lava ribbons.
+    const pos=new THREE.BufferAttribute(new Float32Array(n*3),3)
+    const episode=new THREE.BufferAttribute(new Float32Array(n*4),4)
+    const skin=new THREE.BufferAttribute(new Float32Array(n),1)
+    for(const [k,flow] of tongues.entries()){
+      for(const [i,row] of this.paths[k].entries()){
+        const {x,z,t,dx,dz,width}=row
+        const fork=flow.branch ? smoothstep(.2,.42,t) : 1
+        for(let j=0;j<cols;j++){
+          const u=2*j/(cols-1)-1,idx=(k*rows+i)*cols+j
+          const crust=Math.sqrt(1-u*u)*(.73+.27*Math.sin(43*t+u*u*2+flow.seed))
+          pos.setXYZ(idx,x+dx*u,width*.74*crust,z+dz*u)
+          episode.setXYZW(idx,flow.start,flow.end,t,fork*(1-smoothstep(.91,1,t)))
+          skin.setX(idx,crust)
+        }
+      }
+    }
+    geometry.setAttribute('position',pos)
+    geometry.setAttribute('aEpisode',episode)
+    geometry.setAttribute('aSkin',skin)
     const indices=[]
     for(let k=0;k<tongues.length;k++) for(let i=0;i<rows-1;i++) for(let j=0;j<cols-1;j++){
       const a=(k*rows+i)*cols+j
@@ -39,14 +60,25 @@ export class PillowFlows {
     }
     geometry.setIndex(indices)
     this.mesh=new THREE.Mesh(geometry,new THREE.ShaderMaterial({
-      uniforms:{uTime:{value:0}},
+      uniforms:{uTime:{value:0},uProgress:{value:0},uSea:{value:0},tForestGround:{value:null}},
       vertexShader:`
-        attribute vec2 aSkin;
+        ${FOREST_GROUND_GLSL}
+        attribute vec4 aEpisode;
+        attribute float aSkin;
+        uniform float uProgress,uSea;
         varying vec2 vSkin;
         varying vec3 vWorld;
         void main(){
-          vWorld=position; vSkin=aSkin;
-          gl_Position=projectionMatrix*viewMatrix*vec4(position,1.);
+          float bed=forestGroundAt(position.xz).x;
+          float age=(uProgress-aEpisode.x)/(aEpisode.y-aEpisode.x);
+          float front=clamp(age*1.25,0.,1.);
+          float growth=smoothstep(0.,.075,front-aEpisode.z)*aEpisode.w*
+            (1.-smoothstep(aEpisode.y,aEpisode.y+.14,uProgress))*
+            (1.-smoothstep(uSea-18.,uSea,bed));
+          vWorld=position;
+          vWorld.y=min(uSea-1.,bed+position.y*growth-1.-7.*(1.-growth));
+          vSkin=vec2((1.-smoothstep(.12,.72,age-aEpisode.z*.8))*growth,aSkin);
+          gl_Position=projectionMatrix*viewMatrix*vec4(vWorld,1.);
         }`,
       fragmentShader:`
         uniform float uTime;
@@ -58,7 +90,9 @@ export class PillowFlows {
           vec2 p=vWorld.xz*.32;
           float grain=vfbm(p*2.);
           float plate=vfbm(p*.78+grain*.38);
-          float seam=1.-smoothstep(.006,.038,abs(plate-.46));
+          // Average thin incandescent seams over a pixel as the camera moves.
+          float width=max(.032,.5*fwidth(plate));
+          float seam=(1.-smoothstep(.006,.006+width,abs(plate-.46)))*(.044/(.012+width));
           float exposed=smoothstep(.51,.72,plate+.06*sin(uTime*2.+p.x));
           float light=.36+.64*max(0.,dot(n,normalize(vec3(.5,1.,.2))));
           vec3 basalt=vec3(.044,.054,.067)*light*(.4+grain*1.45)*(.65+.35*vSkin.y);
@@ -71,7 +105,7 @@ export class PillowFlows {
     this.mesh.visible=false
   }
 
-  update(terrain:Pick<Terrain,'renderedHeight'>,p:number,time:number,sea=0) {
+  update(terrain:Pick<Terrain,'renderedHeight'|'lavaGroundTexture'>,p:number,time:number,sea=0) {
     this.outlets.length=0
     const floor=terrain.renderedHeight(0,0)
     // Raise the melt to the lowest saddle as the rim emerges. The opaque
@@ -88,42 +122,30 @@ export class PillowFlows {
       this.pool.material.uniforms.uTime.value=time
       this.pool.material.uniforms.uRadiance.value=1.35*(1-smoothstep(.93,1,p))
     }
-    const g=this.mesh.geometry,pos=g.attributes.position,skin=g.attributes.aSkin
-    this.mesh.material.uniforms.uTime.value=time
+    const uniforms=this.mesh.material.uniforms
+    uniforms.uTime.value=time
+    uniforms.uProgress.value=p
+    uniforms.uSea.value=sea
+    uniforms.tForestGround.value=terrain.lavaGroundTexture
+    if(floor>sea+110){
+      this.mesh.visible=false
+      return
+    }
     let count=0,first=0
     for (let k=0;k<tongues.length;k++) {
       const flow=tongues[k]
       if(p<=flow.start) break
       const age=(p-flow.start)/(flow.end-flow.start)
-      if(age>1.68){first=k+1;continue}
+      if(p>flow.end+.14){first=k+1;continue}
       const front=clamp(age*1.25,0,1)
       const path=this.paths[k]
       const tip=path[Math.floor(Math.max(0,front-.06)*(rows-1))]
       if(age<1 && front>.06 && (!flow.branch || front>.36))
         this.outlets.push({x:tip.x,z:tip.z,radius:tip.width*.85})
-      for(let i=0;i<rows;i++){
-        const {x,z,t,dx,dz,width}=path[i]
-        const fork=flow.branch ? smoothstep(.2,.42,t) : 1
-        const growth=smoothstep(0,.075,front-t)*fork*(1-smoothstep(.91,1,t))*(1-smoothstep(1,1.68,age))
-        const heat=(1-smoothstep(.12,.72,age-t*.8))*growth
-        for(let j=0;j<cols;j++){
-          const u=2*j/(cols-1)-1, a=x+dx*u, b=z+dz*u
-          const bed=terrain.renderedHeight(a,b)
-          const crust=Math.sqrt(1-u*u)*(.73+.27*Math.sin(43*t+u*u*2+flow.seed))
-          const submerged=1-smoothstep(sea-18,sea,bed)
-          const h=width*.74*growth*crust*submerged
-          // Sink dormant rows and edges into the ground, never clip the vent
-          // with a solid lid or draw pillows hovering over a falling slope.
-          const idx=(k*rows+i)*cols+j
-          pos.setXYZ(idx,a,Math.min(sea-1,bed+h-1-7*(1-growth*submerged)),b)
-          skin.setXY(idx,heat*submerged,crust)
-        }
-      }
       count++
     }
     const stride=(rows-1)*(cols-1)*6
-    g.setDrawRange(first*stride,count*stride)
-    pos.needsUpdate=skin.needsUpdate=true
+    this.mesh.geometry.setDrawRange(first*stride,count*stride)
     this.mesh.visible=count>0 && p<1
   }
 

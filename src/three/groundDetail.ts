@@ -3,6 +3,7 @@ import { fbm2, smoothstep, GLSL_NOISE, GLSL_LAND_NOISE } from '../lib/noise'
 import type { Terrain } from './terrain'
 import type { AssetLibrary } from './textures'
 import { ROCK_FRAME_GLSL } from './rockMapping'
+import { updateIndexedNormals } from './updateNormals'
 
 /** Bounded WebGL alternative to hardware tessellation. Actual displaced
  * triangles, concentrated around a ground-level camera, not a parallax map.
@@ -22,6 +23,7 @@ export class GroundDetail {
   private radius = 120
   private readonly rings = 64
   private readonly segments = 96
+  private pending?: Generator<void>
 
   constructor(private terrain: Terrain, assets: AssetLibrary) {
     const count = (this.rings + 1) * this.segments
@@ -80,16 +82,36 @@ export class GroundDetail {
     this.mesh.visible = false
   }
 
-  update(dt: number, camera: THREE.Camera, enabled: boolean) {
+  update(dt: number, camera: THREE.Camera, enabled: boolean, budgetMs = Infinity) {
     this.timer += dt
     const y = this.terrain.renderedHeight(camera.position.x, camera.position.z)
     const altitude = camera.position.y - y
-    this.mesh.visible = enabled && altitude < 220 && altitude > .2
-    if (!this.mesh.visible) return false
+    if (!enabled || altitude >= 220 || altitude <= .2) {
+      this.mesh.visible=false
+      this.pending=undefined
+      this.version=-1
+      return false
+    }
     const x = Math.round(camera.position.x / 4) * 4, z = Math.round(camera.position.z / 4) * 4
     const version = this.terrain.geometry.getAttribute('position').version
     const moved = (this.center.x - x) ** 2 + (this.center.y - z) ** 2 >= 16
-    if (this.timer < .25 || (!moved && version === this.version && Math.abs(altitude - this.lastAltitude) < 5)) return false
+    if (!this.pending) {
+      if (this.timer < .25 || (!moved && version === this.version && Math.abs(altitude - this.lastAltitude) < 5)) return false
+      this.pending=this.rebuild(x,z,y,altitude,version)
+    }
+    const deadline=performance.now()+budgetMs
+    do {
+      if (this.pending.next().done) {
+        this.pending=undefined
+        this.mesh.visible=true
+        return true
+      }
+    } while (performance.now()<deadline)
+    return false
+  }
+
+  // Keep drawing the previous GPU patch until all new rings are ready.
+  private *rebuild(x:number,z:number,y:number,altitude:number,version:number) {
     this.timer = 0
     this.center.set(x, z)
     this.version = version
@@ -112,11 +134,11 @@ export class GroundDetail {
         uv.setXY(i, wx * .12, wz * .12)
         exposure.setX(i, edge * bare)
       }
+      if (r%3===2) yield
     }
     pos.needsUpdate = uv.needsUpdate = exposure.needsUpdate = true
-    geometry.computeVertexNormals()
+    updateIndexedNormals(geometry)
     geometry.computeBoundingSphere()
-    return true
   }
 
   dispose() {

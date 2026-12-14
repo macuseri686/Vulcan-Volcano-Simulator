@@ -145,6 +145,9 @@ export class PostFX {
 
   render(dt: number) {
     this.rainGlass.update(dt)
+    // Include the final camera translation (including blast shake) in the
+    // inverse depth reconstruction used by both air and water scattering.
+    this.camera.updateMatrixWorld()
     const u = this.atmosphere.uniforms
     u.tDepth.value = this.composer.readBuffer.depthTexture
     u.uInverseProjection.value.copy(this.camera.projectionMatrixInverse)

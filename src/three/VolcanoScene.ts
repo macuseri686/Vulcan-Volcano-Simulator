@@ -3,10 +3,12 @@ import { calderaEruption, calderaVentSites, calderaBoundaryPoint } from '../sim/
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import type { EnvironmentDef, Params, VolcanoType, VolcanoKind } from '../sim/data'
 import { ENV_BY_ID, TYPE_BY_ID } from '../sim/data'
-import { demSpan, loadDems } from '../sim/dem'
+import { demSpan, loadDems, installDemDetail, demTile } from '../sim/dem'
+import type { SiteResult, SiteRequest, FinishedLandscape } from './site.worker'
+import { stageGeometry } from './siteBuffers'
 import { loadTerrainAO } from '../sim/terrainAO'
-import { loadCraterSurvey } from '../sim/craterSurvey'
-import { landCoverAt, loadLandCover } from '../sim/landcover'
+import { loadCraterSurvey, currentCraterSurvey } from '../sim/craterSurvey'
+import { landCoverAt, loadLandCover, getLandCoverTile } from '../sim/landcover'
 import { computeDerived, type Derived } from '../sim/physics'
 import { activeFissures, eruptionRiftTime, fieldAt, fractureLines } from '../sim/fissure'
 import { RiftMelt } from './riftMelt'
@@ -108,7 +110,6 @@ export class VolcanoScene {
   private erupDur = 36
   private blastFired = false
   private preparingBlast = false
-  private chunksWarmed = false
 
   /** Excavation chunks and the blast-scar delta field for the opening salvo
    * depend only on the finished terrain, so bake them while the scene idles
@@ -123,13 +124,6 @@ export class VolcanoScene {
     this.fragments.prepare(this.terrain, damage)
     this.fragments.prepareStep(3)
     this.terrain.prepareBlastField(damage)
-    // Chunk geometry is new: its programs and VBOs would otherwise first
-    // appear on the explosion frame. One offscreen frame bakes them in.
-    if (this.fragments.ready) {
-      if (!this.chunksWarmed) { this.chunksWarmed = true; this.warmupPrograms() }
-    } else {
-      this.chunksWarmed = false
-    }
   }
   private scarStart = 0
   private scarTarget = 0
@@ -284,7 +278,7 @@ export class VolcanoScene {
     this.fragments = new TerrainFragments(this.scene)
     this.interior = new MagmaInterior(this.scene)
 
-    this.lava = new LavaSystem(this.scene, this.assets)
+    this.lava = new LavaSystem(this.scene, this.assets, this.forest)
 
     this.ash = new AshFall(this.assets)
     this.scene.add(this.ash.points)
@@ -306,6 +300,7 @@ export class VolcanoScene {
     this.lava.setSmokeLighting(this.smokeLighting)
 
     this.post = new PostFX(this.renderer, this.scene, this.camera)
+    this.post.atmosphere.sun=this.skyRig.sun
     this.post.rainGlass.setWeather(this.weather.kind)
 
     this.buildWorld(true)
@@ -357,9 +352,25 @@ export class VolcanoScene {
       // offscreen frame forces them without touching the visible canvas.
       const rt = new THREE.WebGLRenderTarget(64, 64)
       this.renderer.setRenderTarget(rt)
-      this.renderer.render(this.scene, this.camera)
-      this.renderer.setRenderTarget(null)
-      rt.dispose()
+      // Some drivers defer specialization until the first real draw. Match
+      // the attribute layouts used by flat formation sheets and lit debris.
+      const proxies=new THREE.Group()
+      const lit=new THREE.PlaneGeometry()
+      const flat=lit.clone().deleteAttribute('normal')
+      for (const material of [...this.formation.warmupMaterials,this.lava.mudMaterial]) proxies.add(new THREE.Mesh(flat,material))
+      for (const material of [this.lava.flowMaterial,this.fragments.warmupMaterial])
+        proxies.add(new THREE.Mesh(lit,material))
+      for (const mesh of proxies.children) mesh.frustumCulled=false
+      this.scene.add(proxies)
+      try {
+        this.renderer.render(this.scene, this.camera)
+      } finally {
+        this.scene.remove(proxies)
+        this.renderer.setRenderTarget(null)
+        flat.dispose()
+        lit.dispose()
+        rt.dispose()
+      }
     } finally {
       for (const o of hidden) o.visible = false
     }
@@ -644,17 +655,75 @@ export class VolcanoScene {
     }
   }
 
-  setScene(kind: VolcanoKind, env: EnvironmentDef, params: Params) {
+  private pendingSite?: () => void
+  private siteUpload?: ReturnType<typeof stageGeometry>
+  private nextShore?: Float32Array
+
+  queueSite(apply?: () => void,site?:SiteResult) {
+    this.siteUpload?.return()
+    this.siteUpload=undefined
+    this.water?.stageMask(this.renderer)
+    this.nextShore=site?.mask?.field
+    if (site) {
+      const packets=[site.terrain.geometry]
+      if (site.terrain.walls) packets.push(site.terrain.walls.geometry)
+      if (site.terrain.lake) packets.push(site.terrain.lake)
+      for (const mesh of site.landscape) if (mesh.coast) packets.push(mesh.geometry)
+      this.siteUpload=stageGeometry(this.renderer,packets)
+    }
+    this.pendingSite=apply
+    window.clearTimeout(this.surfaceTimer)
+  }
+
+  // Capture immediately after drawing: the WebGL back buffer is discarded
+  // on presentation. Fade just the landscape, leaving all controls live.
+  private swapSite() {
+    if (this.nextShore) {
+      this.water.stageMask(this.renderer,this.nextShore)
+      this.nextShore=undefined
+      return
+    }
+    if (this.siteUpload && !this.siteUpload.next().done) return
+    this.siteUpload=undefined
+    const apply=this.pendingSite!
+    this.pendingSite=undefined
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return apply()
+    const last=document.createElement('canvas')
+    last.width=this.canvas.width
+    last.height=this.canvas.height
+    last.style.cssText='position:absolute;inset:0;width:100%;height:100%;pointer-events:none'
+    last.getContext('2d')?.drawImage(this.canvas,0,0)
+    this.canvas.after(last)
+    try {
+      apply()
+    } finally {
+      requestAnimationFrame(()=>{
+        const fade=last.animate([{opacity:1,transform:'scale(1)'},{opacity:0,transform:'scale(1.035)'}],
+          {duration:650,easing:'ease-in-out'})
+        fade.onfinish=fade.oncancel=()=>last.remove()
+      })
+    }
+  }
+
+  setScene(kind: VolcanoKind, env: EnvironmentDef, params: Params, site?:SiteResult) {
+    if (site) installDemDetail(env.id,env.seaLevel,site.detail)
     this.env = env
     this.scene.fog = new THREE.FogExp2(env.fogColor, env.fogDensity)
     this.water.setEnvironment(env, false)
     this.skyRig.setEnvironment(env, this.scene)
     this.applyCloudCoverage(env)
-    this.setVolcano(kind, params)
+    this.setVolcano(kind, params, site)
     this.reset(true)
+    this.shadowTerrainVersion=-1
+    if (site && this.tween && !this.roam) {
+      // Do not fly through a new mountain from the previous site's camera.
+      this.camera.position.copy(this.tween.p1)
+      this.controls.target.copy(this.tween.t1)
+      this.tween=null
+    }
   }
 
-  setVolcano(kind: VolcanoKind, params: Params) {
+  setVolcano(kind: VolcanoKind, params: Params, site?:SiteResult) {
     this.type = TYPE_BY_ID[kind]
     this.params = params
     this.snowLine = params.snowLine
@@ -662,10 +731,10 @@ export class VolcanoScene {
     this.derived = computeDerived(this.type, this.params, this.env)
     this.formed = false
     this.phase = 'idle'
-    this.terrain.build(this.env, this.type, this.params)
-    this.landscape.build(this.env, this.type, this.params)
-    this.forest.configure(this.env, this.type, this.params)
-    if (this.env.water) this.water.buildMask(this.env)
+    this.terrain.build(this.env, this.type, this.params,site?.terrain)
+    this.landscape.build(this.env, this.type, this.params,site?.landscape)
+    this.forest.configure(this.env, this.type, this.params,site?.stands)
+    if (this.env.water) this.water.buildMask(this.env,site?.mask)
     this.ventY = this.terrain.analytic(0, 0)
     this.baseY = this.terrain.analyticBase(0, 0)
     this.lava.reset()
@@ -868,6 +937,55 @@ export class VolcanoScene {
     this.applyResolution()
   }
 
+  private finishWorker?:Worker
+  private finishUpload?:Generator<void,void>
+
+  private cancelLandscape() {
+    this.finishWorker?.terminate()
+    this.finishWorker=undefined
+    this.finishUpload?.return()
+    this.finishUpload=undefined
+  }
+
+  // The last construction keyframe is deterministic: deposits have settled
+  // out by then. Survey its streams, coastal faces and depth mask in advance.
+  private prepareLandscape() {
+    if (!this.env.water && this.type.id!=='fissure') return
+    const id=this.env.id
+    const fallback=()=>{
+      this.cancelLandscape()
+      this.finishUpload=this.recoverLandscape()
+    }
+    try {
+      const worker=new Worker(new URL('./site.worker.ts',import.meta.url),{type:'module'})
+      this.finishWorker=worker
+      worker.onmessage=({data}:MessageEvent<FinishedLandscape>)=>{
+        if (worker!==this.finishWorker) return
+        this.cancelLandscape()
+        this.finishUpload=this.installLandscape(data)
+      }
+      worker.onerror=worker.onmessageerror=()=>{
+        if (worker===this.finishWorker) fallback()
+      }
+      worker.postMessage({id,kind:this.type.id,params:{...this.params},finished:true,
+        dem:demTile(id),cover:getLandCoverTile(id),crater:currentCraterSurvey()} satisfies SiteRequest)
+    } catch {
+      fallback()
+    }
+  }
+
+  private *recoverLandscape() {
+    while (!this.formed) yield
+    this.landscape.build(this.env,this.type,this.params)
+    if (this.env.water) this.water.buildMask(this.env)
+  }
+
+  private *installLandscape(data:FinishedLandscape) {
+    yield* stageGeometry(this.renderer,data.landscape.map(m=>m.geometry),()=>this.formed)
+    this.landscape.build(this.env,this.type,this.params,data.landscape)
+    if (data.mask) this.water.buildMask(this.env,data.mask)
+  }
+
   form() {
     if (this.phase === 'forming') return
     this.phase = 'forming'
@@ -878,19 +996,23 @@ export class VolcanoScene {
     this.callbacks.onPhase('forming')
     this.callbacks.onProgress(0)
     this.resetFX()
+    const fresh=this.terrain.progressValue===0 && !this.terrain.blastDamageValue
     this.terrain.resetDeposits()
     this.landscape.suspendCoast()
     this.gaugeLeverAt = this.time
     this.terrain.setBlastDamage(0)
     this.terrain.resetSnow()
-    this.terrain.setProgress(0)
-    if (this.env.water) this.water.buildMask(this.env)
+    if (!fresh) {
+      this.terrain.setProgress(0)
+      if (this.env.water) this.water.buildMask(this.env)
+    }
     this.terrain.setAsh(0)
     this.terrain.setHeat(0)
     this.lava.reset()
     this.frameCamera(false)
     if (!this.roam) this.controls.autoRotate = this.autoOrbit
     this.formation.start(this.type, this.env)
+    this.prepareLandscape()
   }
 
   erupt() {
@@ -915,7 +1037,8 @@ export class VolcanoScene {
     const damage = this.openingDamage()
     this.calderaCurrentsStarted = false
     this.preparingBlast = this.type.id !== 'caldera' && damage > this.scarStart + 0.01
-    if (this.type.id === 'caldera') this.terrain.prepareBlastField(damage)
+    // The operator can erupt immediately, before a single armed idle tick.
+    if (this.type.id === 'caldera' || this.preparingBlast) this.terrain.prepareBlastField(damage)
     if (this.preparingBlast) this.fragments.prepare(this.terrain, damage)
     if (!this.roam) this.controls.autoRotate = false
 
@@ -1072,7 +1195,7 @@ export class VolcanoScene {
       return
     }
     this.lava.beginBuild(this.terrain, this.type, this.env, this.params, this.derived,
-      Math.atan2(this.camera.position.z, this.camera.position.x))
+      Math.atan2(this.camera.position.z, this.camera.position.x),this.erupDur*.62)
     this.jet.setVents(this.eruptionVents())
   }
 
@@ -1116,9 +1239,11 @@ export class VolcanoScene {
       this.controls.autoRotate = this.autoOrbit
     }
     this.terrain.resetDeposits()
-    this.terrain.setBlastDamage(0)
-    this.terrain.resetSnow()
-    this.terrain.setProgress(0)
+    if (!freshScene) {
+      this.terrain.setBlastDamage(0)
+      this.terrain.resetSnow()
+      this.terrain.setProgress(0)
+    }
     this.forest.setProgress(0)
     if (!freshScene && this.trackingVent) this.frameCamera()
     if (!freshScene && this.type.id === 'fissure') this.landscape.build(this.env, this.type, this.params)
@@ -1134,6 +1259,7 @@ export class VolcanoScene {
   }
 
   private resetFX() {
+    this.cancelLandscape()
     this.pillows.mesh.visible=false
     this.pillows.pool.visible=false
     this.water.gas.reset()
@@ -1243,6 +1369,7 @@ export class VolcanoScene {
     }
 
     if (this.formed) this.terrain.settleSnow(dt)
+    if (this.formed) this.fragments.stagePrepared()
     this.updateFX(dt)
     updateVolcanoAudio(this.soundState())
     this.updateSun()
@@ -1250,6 +1377,8 @@ export class VolcanoScene {
     this.post.setTime(this.time)
     this.render(dt)
     this.updateTelemetry(dt)
+    if (this.pendingSite) this.swapSite()
+    else if (this.finishUpload?.next().done) this.finishUpload=undefined
   }
 
   private formHeavyAccum = 0
@@ -1264,6 +1393,9 @@ export class VolcanoScene {
     // leave the first rows at an earlier deposit height and redirect overflow.
     this.terrain.setProgress(p, p>=1 && this.type.id==='fissure' ? 0 : 3)
     this.terrain.stepProgress(3)
+    // The analytic collision surface describes the finished volcano, so bake
+    // it during construction rather than blocking the first armed frame.
+    this.terrain.ensureGrid(2)
     this.formHeavyAccum += dt
     const heavy = this.formHeavyAccum >= 1 / 18 || p >= 1
     if (heavy) {
@@ -1314,15 +1446,7 @@ export class VolcanoScene {
       this.formation.finish()
       this.jet.stop()
       this.phase = 'armed'
-      if (this.type.id === 'fissure') {
-        this.landscape.build(this.env, this.type, this.params)
-      }
-      if (this.env.water) {
-        this.landscape.rebuildCoast(this.env)
-        this.water.buildMask(this.env)
-      }
       this.callbacks.onPhase('armed')
-      window.setTimeout(() => this.terrain.ensureGrid(), 80)
     }
   }
 
@@ -1587,7 +1711,7 @@ export class VolcanoScene {
     this.fragments.update(dt)
     this.forest.update(this.camera,this.pointScale)
     const submerged=this.env.water && this.camera.position.y<this.env.seaLevel
-    if (this.groundDetail.update(dt, this.camera, this.quality !== 'balanced' && !submerged)) {
+    if (this.groundDetail.update(dt, this.camera, this.quality !== 'balanced' && !submerged, 1.3)) {
       this.renderer.shadowMap.needsUpdate = true
     }
     this.ash.update(
@@ -1607,7 +1731,7 @@ export class VolcanoScene {
     const solar = solarLighting(this.hour)
     const daylight = solar.daylight
     this.daylightUniform.value = .025 + daylight * .975 + this.weather.flash * .5
-    this.lava.setDaylight(this.daylightUniform.value)
+    this.lava.setDaylight(this.daylightUniform.value,this.skyRig.sun,this.skyRig.sunDir)
     this.formation.setDaylight(this.daylightUniform.value)
     this.weather.update(dt, this.time, this.camera, this.terrain, daylight, this.windDir, this.pointScale, this.shakeOffset)
     updateWeatherAudio({ kind: this.weather.kind, wind: this.params.wind })
@@ -1698,9 +1822,6 @@ export class VolcanoScene {
     au.uSunColor.value.copy(this.skyRig.sun.color)
     au.uSunDirection.value.copy(this.skyRig.sunDir)
     au.uSunPower.value = this.skyRig.sun.intensity / 3.6
-    au.uShadowMatrix.value.copy(this.skyRig.sun.shadow.matrix)
-    au.tSunShadow.value = this.skyRig.sun.shadow.map?.depthTexture ?? null
-    au.uShadowReady.value = au.tSunShadow.value && this.skyRig.sun.castShadow ? 1 : 0
     this.post.bloom.threshold = 1.05 + daylight * .25
     let sourceCount = 0
     for (const sources of [this.lava.heatSources, this.formation.heatSources]) for (const source of sources) {
@@ -1763,8 +1884,11 @@ export class VolcanoScene {
     const extent = (light.shadow.camera as THREE.OrthographicCamera).right
     const dynamic = (this.debris.active || this.jet.active || this.phase === 'forming') &&
       this.time - this.dynamicShadowTime > (this.phase === 'forming' ? 0.25 : 0.1)
+    // The seamount streams a new surface every frame. Keep shadow refreshes
+    // near the old sliced cadence rather than redrawing the whole site at FPS.
+    const streaming=this.phase==='forming'
     if (
-      dynamic || terrainVersion !== this.shadowTerrainVersion ||
+      dynamic || (terrainVersion !== this.shadowTerrainVersion && (!streaming || this.time-this.dynamicShadowTime>.10)) ||
       forestVersion !== this.shadowForestVersion ||
       extent !== this.shadowExtent ||
       this.shadowSunPosition.distanceToSquared(light.position) > 0.01 ||
@@ -1871,6 +1995,8 @@ export class VolcanoScene {
   }
 
   dispose() {
+    this.cancelLandscape()
+    this.queueSite()
     resetVolcanoAudio()
     this.disposed = true
     this.renderer.setAnimationLoop(null)

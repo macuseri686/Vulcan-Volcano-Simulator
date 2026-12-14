@@ -1,10 +1,29 @@
 import * as THREE from 'three'
+import { packGeometry, unpackGeometry } from './siteBuffers'
 import { TERRAIN_SEGMENTS } from './terrainLayout'
 import type { GroundTriangle } from './drape'
 import { fissureSection, fractureLines, riftRelief, type RiftSection } from '../sim/fissure'
 
 type Split = { edge:number; left:Face; right:Face }
 type Face = Split | number
+
+// Structured cloning a sparse array of hundreds of thousands of fracture
+// records stalls the receiving thread. Transfer only the active samples.
+export function packSections(sections:(RiftSection|undefined)[]) {
+  const samples:number[]=[]
+  sections.forEach((s,i)=>{
+    if (s) samples.push(i,s.apron,s.cut,s.opening,s.end,s.banks,s.depth,s.onset,s.time)
+  })
+  return {length:sections.length,samples:Float64Array.from(samples)}
+}
+
+export function unpackSections({length,samples:s}:ReturnType<typeof packSections>) {
+  const sections=new Array<RiftSection|undefined>(length)
+  for(let i=0;i<s.length;i+=9) sections[s[i]]={
+    apron:s[i+1],cut:s[i+2],opening:s[i+3],end:s[i+4],banks:s[i+5],depth:s[i+6],onset:s[i+7],time:s[i+8],
+  }
+  return sections
+}
 
 /** Split long edges only in the rupture corridor. Both incident faces use
  * the same midpoint, including at branch junctions and subdivision limits.
@@ -19,7 +38,26 @@ export class RiftWalls {
   private mesh:THREE.Mesh
   private last=-1
 
-  constructor(private ground:THREE.Mesh, coarse:(RiftSection|undefined)[], site?:string) {
+  pack() {
+    return { geometry:packGeometry(this.mesh.geometry), roots:this.roots, sections:packSections(this.sections),
+      parents:Int32Array.from(this.parents), offsets:Uint32Array.from(this.offsets) }
+  }
+
+  constructor(private ground:THREE.Mesh, coarse:(RiftSection|undefined)[], site?:string, data?:ReturnType<RiftWalls['pack']>) {
+    if (data) {
+      this.roots=data.roots
+      this.sections=unpackSections(data.sections)
+      this.parents=Array.from(data.parents)
+      this.offsets=Array.from(data.offsets)
+      this.base=new Float32Array(this.sections.length)
+      const detail=unpackGeometry(data.geometry)
+      this.indices=Array.from(detail.index!.array)
+      this.mesh=new THREE.Mesh(detail,ground.material)
+      this.mesh.castShadow=this.mesh.receiveShadow=true
+      this.mesh.frustumCulled=false
+      ground.add(this.mesh)
+      return
+    }
     const source=ground.geometry
     const pos=source.attributes.position
     const kept:number[]=[], removed:number[]=[]

@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { describe, expect, it } from 'vitest'
 import { Terrain } from './terrain'
+import { Forest } from './forest'
 import { forestCanGrow } from './forestGround'
 import { TERRAIN_RINGS, TERRAIN_SEGMENTS, terrainRingRadius } from './terrainLayout'
 import { LavaRockFootprint } from './lavaRockFootprint'
@@ -8,6 +9,21 @@ import { TYPE_BY_ID } from '../sim/data'
 import { calderaBoundaryPoint } from '../sim/calderaSequence'
 
 describe('forest roots on the rendered surface', () => {
+  it('clears trees in arrival order inside the lahar and restores them on reset', () => {
+    const times=new THREE.InstancedBufferAttribute(new Float32Array(4),1)
+    const geometry=new THREE.BufferGeometry().setAttribute('aInundation',times)
+    const stands=new Float32Array([50,120,0,1, 50,180,0,1, 90,120,0,1, 50,201,0,1])
+    const forest=Object.assign(Object.create(Forest.prototype),{
+      chunks:[{mesh:{geometry},stands}],flooded:new Set(),mudTime:{value:0},
+    })
+    const channel=new Float32Array([30,0,100,70,0,100, 30,0,200,70,0,200])
+    const route=forest.inundate(channel,2,new Float32Array([0,5]),1)
+    while(!route.next().done) { /* finish the survey */ }
+    expect([...times.array]).toEqual([2,5,0,0])
+    forest.clearMud()
+    expect([...times.array]).toEqual([0,0,0,0])
+    geometry.dispose()
+  })
   it('removes caldera floor trees even where collapse returns ground to its original elevation', () => {
     const points=[calderaBoundaryPoint(2500,.5,.7),calderaBoundaryPoint(2500,2,1.08),
       calderaBoundaryPoint(2500,.5,1.8)]

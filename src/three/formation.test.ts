@@ -101,6 +101,7 @@ describe('formation renderer', () => {
     const position=new THREE.Float32BufferAttribute([200,5,0,220,-5,0],3)
     const reveal={value:.3}
     const system=Object.assign(Object.create(FormationSystem.prototype),{
+      type:TYPE_BY_ID.shield,
       terrain:{geometry:{attributes:{position}}},env:{water:true,seaLevel:0},
       flows:[{mesh:{visible:true},u:{uHeat:{value:1},uReveal:reveal},rockSamples:[{id:0,arrival:.5}]}],
       contacts:[],shoreClock:0,steamBudget:0,puffs:[],random:()=>.5,

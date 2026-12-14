@@ -63,6 +63,8 @@ declare module 'three/addons/postprocessing/SMAAPass.js' {
 declare module 'three/addons/postprocessing/ShaderPass.js' {
   export class ShaderPass {
     constructor(...args: any[])
+    render(renderer: import('three').WebGLRenderer, writeBuffer: import('three').WebGLRenderTarget,
+      readBuffer: import('three').WebGLRenderTarget, deltaTime: number, maskActive: boolean): void
     [key: string]: any
   }
 }

@@ -3,6 +3,20 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js'
 
 /** Depth-aware HDR effects. All radiance is composed before OutputPass. */
 export class AtmospherePass extends ShaderPass {
+  sun?: THREE.DirectionalLight
+
+  override render(...args: Parameters<ShaderPass['render']>) {
+    // RenderPass updates both the projection and the depth attachment. Bind
+    // them here, after that draw, including on the first frame after resize.
+    const u=this.uniforms
+    if (this.sun) {
+      u.uShadowMatrix.value.copy(this.sun.shadow.matrix)
+      u.tSunShadow.value=this.sun.shadow.map?.depthTexture ?? null
+      u.uShadowReady.value=this.sun.castShadow && u.tSunShadow.value ? 1 : 0
+    }
+    super.render(...args)
+  }
+
   constructor() {
     super({
       uniforms: {

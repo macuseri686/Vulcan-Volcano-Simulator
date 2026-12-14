@@ -16,7 +16,32 @@ import { rockGeometry } from './rockGeometry'
 import { formationJetShape, formationClastRate, formationClastHeat } from './formationJet'
 import { calderaVentSites, calderaBoundaryPoint } from '../sim/calderaSequence'
 
-type Flow = { mesh: THREE.Mesh; event: FormationEvent; u: Record<string, THREE.IUniform>; frozen: boolean; center: { x: number; z: number }[]; preparation?: Generator<void, THREE.BufferGeometry>; poolDepth?: number; poolOutlet?: { x: number; z: number }[]; deposited?: number; poolOrigin?: { x: number; z: number }; feeder?: Flow; feedOnly?: boolean; clock?: LayerClock; rockSamples?: { id: number; arrival: number }[]; rockCursor?: number; rockTriangles?: { index: number; arrival: number }[]; triangleCursor?: number; fumeBudget?: number }
+type Flow = {
+  mesh: THREE.Mesh; event: FormationEvent; u: Record<string, THREE.IUniform>; frozen: boolean
+  center: { x: number; z: number }[]; preparation?: Generator<void, THREE.BufferGeometry>
+  footprint?: Generator<void>; poolDepth?: number; poolOutlet?: { x: number; z: number }[]
+  deposited?: number; poolOrigin?: { x: number; z: number }; feeder?: Flow; feedOnly?: boolean
+  clock?: LayerClock; rockSamples?: { id: number; arrival: number }[]; rockCursor?: number
+  rockTriangles?: { index: number; arrival: number }[]; triangleCursor?: number; fumeBudget?: number
+  surfaceVersion?:number; retired?:boolean
+}
+
+/** Sort in small arrival windows. A whole sheet can have over 100k faces. */
+function* arrivalOrder<T extends {arrival:number}>(items:Iterable<T>) {
+  const buckets:T[][]=Array.from({length:256},()=>[])
+  let n=0
+  for (const item of items) {
+    buckets[Math.floor(item.arrival*255)].push(item)
+    if (++n%2048===0) yield
+  }
+  const ordered:T[]=[]
+  for (const bucket of buckets) {
+    bucket.sort((a,b)=>a.arrival-b.arrival)
+    for (const item of bucket) ordered.push(item)
+    if (bucket.length>256) yield
+  }
+  return ordered
+}
 type Clast = {
   kind: FormationProcess; x0: number; z0: number; y0: number; x1: number; z1: number
   age: number; flight: number; peak: number; size: number; spin: number
@@ -70,8 +95,12 @@ export class FormationSystem {
   private readonly jetAxis = new THREE.Vector3(0, 1, 0)
   private readonly clastLightPosition = new THREE.Vector3()
   private clastLightPower = 0
+  // Keep a reference to each program even between non-overlapping episodes.
+  readonly warmupMaterials: THREE.ShaderMaterial[]
 
   constructor(private terrain: Terrain) {
+    const uniforms={...THREE.UniformsLib.fog,tForestGround:{value:terrain.forestSurfaceTexture}}
+    this.warmupMaterials=[this.poolMaterial(uniforms),this.flowMaterial(uniforms,false),this.flowMaterial(uniforms,true)]
     this.group.add(...this.lights)
     const geometry = rockGeometry(4817, 2)
     geometry.setAttribute('aHeat', this.heat)
@@ -217,29 +246,12 @@ export class FormationSystem {
     const depth = Math.max(8, Math.min(32, this.type.profile.height * .012))
     const poolOutlet = trunk ?? spillRoute(height, origin, radius)
     const footprint = sheet?.footprint ?? poolFootprint(height, origin, radius, depth)
-    const positions: number[] = [], uvs: number[] = [], indices: number[] = []
     const center: { x: number; z: number }[] = []
     const { n, cells, point } = footprint
-    for (let i = 0; i < n * n; i++) {
-      const p = point(i)
-      positions.push(p.x, 0, p.z)
-      uvs.push((i % n) / (n - 1), Math.floor(i / n) / (n - 1))
-      // Sparse splats keep overlapping pool deposits bounded and affordable.
-      if (cells[i] && i % 9 === 0) center.push(p)
-    }
-    for (let z = 0; z < n - 1; z++) for (let x = 0; x < n - 1; x++) {
-      const a = z * n + x, b = a + 1, c = a + n, d = c + 1
-      if (cells[a] && cells[b] && cells[c]) indices.push(a, c, b)
-      if (cells[b] && cells[c] && cells[d]) indices.push(b, c, d)
-    }
+    // The hidden placeholder is replaced by the conforming sheet before
+    // the first draw. Only the deposit samples are needed in the meantime.
+    for (let i=0;i<n*n;i+=9) if (cells[i]) center.push(point(i))
     const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
-    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
-    geometry.setAttribute('aPhase', new THREE.Float32BufferAttribute(new Float32Array(n * n), 1))
-    geometry.setAttribute('aShore', new THREE.Float32BufferAttribute(new Float32Array(n * n).fill(20), 1))
-    geometry.setAttribute('aArrival', new THREE.Float32BufferAttribute(footprint.arrival, 1))
-    geometry.setAttribute('aCoverage', new THREE.Float32BufferAttribute(Float32Array.from(cells), 1))
-    geometry.setIndex(indices); geometry.computeVertexNormals()
     const u = {
       ...THREE.UniformsLib.fog,
       uTime: { value: 0 }, uHeat: { value: 1 }, uReveal: { value: 0 },
@@ -252,8 +264,18 @@ export class FormationSystem {
       uWaterline: {value:this.env.water ? this.env.seaLevel+.25 : -1e6},
       tForestGround: { value: this.terrain.forestSurfaceTexture },
     }
-    const material = new THREE.ShaderMaterial({
-      uniforms: u, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    const mesh = new THREE.Mesh(geometry, this.poolMaterial(u))
+    mesh.frustumCulled = false; mesh.visible = false; mesh.renderOrder = formationLayerOrder(event.start)
+    this.group.add(mesh)
+    const preparation = this.poolTerrainGeometry(origin, radius, footprint)
+    const feeder = channel.length > 1 ? this.makeFlow(event, channel, true) : undefined
+    return { mesh, event, u, frozen: false, center, poolDepth: depth, poolOutlet,
+      preparation, poolOrigin: broad ? source : seed, feeder, clock: feeder?.clock ?? {} }
+  }
+
+  private poolMaterial(uniforms:Record<string,THREE.IUniform>) {
+    return new THREE.ShaderMaterial({
+      uniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide,
       polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4,
       fog: true,
       vertexShader: lavaVertex
@@ -272,10 +294,6 @@ export class FormationSystem {
         // shoreline discard are undefined and can inject NaNs into HDR bloom.
         .replace('if (uLake > 0.5) {', 'if (false) {')
         .replace('vec3 n = vSurfaceNormal * inversesqrt(max(dot(vSurfaceNormal, vSurfaceNormal), 1e-12));', 'vec3 n = vec3(0.0, 1.0, 0.0);')
-        // Edifice uplift must not scan vertically through the noise field and
-        // replace every bright crack at once.
-        .replace('vec3 p = (vSurface - drift) * 0.055;',
-          'vec3 p = (vec3(vSurface.x,0.0,vSurface.z) - drift) * 0.055;')
         .replace('gl_FragColor = vec4(col, 1.0);', `
           float bed=forestGroundAt(vSurface.xz).x;
           if(bed<=uWaterline) discard;
@@ -289,29 +307,22 @@ export class FormationSystem {
           // again, bypassing the cooling/black-crust lifecycle entirely.
           // Travel time through connected low cells, not a simultaneous
           // circular alpha reveal. The feeder reaches the pool before it fills.
-          float front=uReveal;
-          float edge=1.0-smoothstep(max(0.0,front-.08),max(.001,front),vArrival);
+          float edge=1.0-smoothstep(max(0.0,uReveal-.08),max(.001,uReveal),vArrival);
           edge*=mix(1.0-smoothstep(.46,.5,length(vUv-.5)),1.0,uSheet);
           edge*=smoothstep(.15,.85,vCoverage);
           float alpha=uFade*support*edge;
           if(alpha<.001)discard;
           gl_FragColor = vec4(col, alpha);`),
     })
-    const mesh = new THREE.Mesh(geometry, material)
-    mesh.frustumCulled = false; mesh.visible = false; mesh.renderOrder = formationLayerOrder(event.start)
-    this.group.add(mesh)
-    // Open batches must conform to the actual terrain faces, not bridge a
-    // steep mouth edge between coarse grid vertices. Build intersections in
-    // the same bounded incremental preparation path used for stream ribbons.
-    const preparation = this.poolTerrainGeometry(origin, radius, footprint)
-    const feeder = channel.length > 1 ? this.makeFlow(event, channel, true) : undefined
-    return { mesh, event, u, frozen: false, center, poolDepth: depth, poolOutlet,
-      preparation, poolOrigin: broad ? source : seed, feeder, clock: feeder?.clock ?? {} }
   }
 
   private *poolTerrainGeometry(origin: { x: number; z: number }, radius: number,
     footprint: ReturnType<typeof poolFootprint>): Generator<void, THREE.BufferGeometry> {
     const positions: number[] = [], uvs: number[] = [], arrival: number[] = [], coverage: number[] = []
+    // Neighbouring faces share vertices on the radial grid. Refined fault
+    // faces can have several distinct samples per coarse vertex.
+    const vertices=this.type.id==='fissure' ? null : new Map<number,number>()
+    const indices:number[]=[]
     let tick = 0
     for (const triangle of this.terrain.iterateSurfaceTriangles(
       origin.x - radius, origin.z - radius, origin.x + radius, origin.z + radius)) {
@@ -332,6 +343,13 @@ export class FormationSystem {
       }
       if (!nearby) continue
       for (const p of triangle) {
+        if (vertices) {
+          const id=this.terrain.surfaceVertexIndex(p.x,p.z)
+          const existing=vertices.get(id)
+          if (existing!==undefined) { indices.push(existing); continue }
+          vertices.set(id,arrival.length)
+          indices.push(arrival.length)
+        }
         positions.push(p.x, p.y, p.z)
         const pu = (p.x - origin.x) / (radius * 2) + .5
         const pv = (p.z - origin.z) / (radius * 2) + .5
@@ -348,13 +366,16 @@ export class FormationSystem {
     geometry.setAttribute('aShore', new THREE.Float32BufferAttribute(new Float32Array(count).fill(20), 1))
     geometry.setAttribute('aArrival', new THREE.Float32BufferAttribute(arrival, 1))
     geometry.setAttribute('aCoverage', new THREE.Float32BufferAttribute(coverage, 1))
-    geometry.computeVertexNormals()
+    if (vertices) geometry.setIndex(indices)
+    // The pool shader supplies its own flat normal.
     return geometry
   }
 
   /** Ribbon of varying half-width laid along a routed centreline; the vertex
    * shader lifts it onto the live ground, so only the plan view is fixed here. */
   private flowRibbon(center: { x: number; z: number }[], width: number): THREE.BufferGeometry {
+    const metric:number[]=[]
+    let length=0
     const positions: number[] = [], uvs: number[] = [], indices: number[] = []
     const across = 6
     const n = center.length
@@ -364,6 +385,7 @@ export class FormationSystem {
       g.setAttribute('uv', new THREE.Float32BufferAttribute([], 2))
       g.setAttribute('aPhase', new THREE.Float32BufferAttribute([], 1))
       g.setAttribute('aShore', new THREE.Float32BufferAttribute([], 1))
+      g.setAttribute('aMetric', new THREE.Float32BufferAttribute([], 2))
       return g
     }
     for (let i = 0; i < n; i++) {
@@ -376,10 +398,12 @@ export class FormationSystem {
       // Broad at the source, narrowing distally, with a ragged cooled margin.
       const edge = .55 + .45 * Math.abs(Math.sin(t * 11 + 1))
       const half = width * edge * (.45 + .55 * Math.sqrt(t))
+      length+=Math.hypot(center[i].x-prev.x,center[i].z-prev.z)
       for (let j = 0; j <= across; j++) {
         const offset = (j / across * 2 - 1) * half
         positions.push(center[i].x + nx * offset, 0, center[i].z + nz * offset)
         uvs.push(j / across, t)
+        metric.push(offset,length)
         if (i && j) {
           const a = (i - 1) * (across + 1) + j - 1, b = i * (across + 1) + j - 1
           indices.push(a, b + 1, b, a, a + 1, b + 1)
@@ -389,11 +413,11 @@ export class FormationSystem {
     const geometry = new THREE.BufferGeometry()
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
+    geometry.setAttribute('aMetric', new THREE.Float32BufferAttribute(metric, 2))
     const count = positions.length / 3
     geometry.setAttribute('aPhase', new THREE.Float32BufferAttribute(new Float32Array(count), 1))
     geometry.setAttribute('aShore', new THREE.Float32BufferAttribute(new Float32Array(count), 1))
     geometry.setIndex(indices)
-    geometry.computeVertexNormals()
     return geometry
   }
 
@@ -402,7 +426,8 @@ export class FormationSystem {
     const ribbon = this.flowRibbon(center, width)
     // Split at terrain edges: sampling only ribbon vertices bridges ridges,
     // allowing the ground to intermittently occlude an otherwise active flow.
-    const preparation = drapeGeometrySteps(ribbon, (a, b, c, d) => this.terrain.iterateSurfaceTriangles(a, b, c, d), 2)
+    // The moving ribbon derives normals from its displaced surface in GLSL.
+    const preparation = drapeGeometrySteps(ribbon, (a, b, c, d) => this.terrain.iterateSurfaceTriangles(a, b, c, d), 2, false)
     const geometry = ribbon
     const u = {
       ...THREE.UniformsLib.fog,
@@ -411,17 +436,29 @@ export class FormationSystem {
       uLake: { value: 0 }, uSeed: { value: event.angle },
       uBasaltField: { value: this.type.id==='fissure' || this.type.id==='submarine' ? 1 : 0 },
       uWaterline: {value:this.env.water ? this.env.seaLevel+.25 : -1e6},
-      tForestGround: { value: this.terrain.forestSurfaceTexture },
+      tForestGround: { value: this.terrain.lavaGroundTexture },
       uLift: { value: feedOnly ? 1.5 : Math.max(3, this.type.profile.height * .004) },
       uFrozen: { value: 0 }, uFade: { value: 1 },
     }
-    const material = new THREE.ShaderMaterial({
-      uniforms: u, side: THREE.DoubleSide, transparent: true, depthWrite: false,
+    const mesh = new THREE.Mesh(geometry, this.flowMaterial(u,this.type.id==='submarine'))
+    mesh.renderOrder = formationLayerOrder(event.start, feedOnly)
+    mesh.frustumCulled = false
+    mesh.visible = false
+    this.group.add(mesh)
+    return { mesh, event, u, frozen: false, center, preparation, feedOnly, clock: {} }
+  }
+
+  private flowMaterial(uniforms:Record<string,THREE.IUniform>,submarine:boolean) {
+    return new THREE.ShaderMaterial({
+      defines:{ROUTED_LAVA:1},
+      uniforms, side: THREE.DoubleSide, transparent: true, depthWrite: false,
       polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4,
       fog: true,
       vertexShader: lavaVertex
         .replace('void main()', `${FOREST_GROUND_GLSL}\nuniform float uLift;\nuniform float uFrozen;\nvoid main()`)
-        .replace('vec3 p = position;', 'vec3 p = position;\np.y=max(position.y,forestGroundAt(p.xz).x)+uLift;'),
+        .replace('vec3 p = position;', submarine
+          ? 'vec3 p = position; p.y=forestGroundAt(p.xz).x+1.2;'
+          : 'vec3 p = position;\np.y=max(position.y,forestGroundAt(p.xz).x)+uLift;'),
       // uFade lets a stream dissolve into the ground as it cools, rather than
       // being buried by the growing edifice and vanishing abruptly.
       fragmentShader: lavaFragment
@@ -433,34 +470,35 @@ export class FormationSystem {
         .replace('vec3 n = vSurfaceNormal * inversesqrt(max(dot(vSurfaceNormal, vSurfaceNormal), 1e-12));',
           'vec3 surfaceCross=cross(dFdx(vSurface),dFdy(vSurface));vec3 n=surfaceCross*inversesqrt(max(dot(surfaceCross,surfaceCross),1e-12));if(n.y<0.0)n=-n;'),
     })
-    const mesh = new THREE.Mesh(geometry, material)
-    mesh.renderOrder = formationLayerOrder(event.start, feedOnly)
-    mesh.frustumCulled = false
-    mesh.visible = false
-    this.group.add(mesh)
-    return { mesh, event, u, frozen: false, center, preparation, feedOnly, clock: {} }
   }
 
-  private prepareRockFootprint(flow: Flow) {
+  private *prepareRockFootprint(flow: Flow) {
     const geometry = flow.mesh.geometry, pos = geometry.getAttribute('position')
     const arrival = geometry.getAttribute('aArrival'), coverage = geometry.getAttribute('aCoverage')
     const uv = geometry.getAttribute('uv')
     const samples = new Map<number, number>()
     for (let i = 0; i < pos.count; i++) {
+      if (i%1024===0) yield
       if (coverage && coverage.getX(i) < .15) continue
       const id = this.terrain.surfaceVertexIndex(pos.getX(i), pos.getZ(i))
       const t = clamp(arrival ? arrival.getX(i) : uv.getY(i), 0, 1)
       samples.set(id, Math.min(samples.get(id) ?? 1, t))
     }
-    flow.rockSamples = [...samples].map(([id, arrival]) => ({ id, arrival })).sort((a, b) => a.arrival - b.arrival)
+    function* entries() {
+      for (const [id,arrival] of samples) yield {id,arrival}
+    }
+    flow.rockSamples = yield* arrivalOrder(entries())
     flow.rockCursor = 0
     const triangles: { index: number; arrival: number }[] = []
-    for (let i = 0; i + 2 < pos.count; i += 3) {
-      if (coverage && Math.max(coverage.getX(i), coverage.getX(i + 1), coverage.getX(i + 2)) < .15) continue
-      const at = (j: number) => clamp(arrival ? arrival.getX(j) : uv.getY(j), 0, 1)
-      triangles.push({ index: i, arrival: Math.max(at(i), at(i + 1), at(i + 2)) })
+    const at = (j: number) => clamp(arrival ? arrival.getX(j) : uv.getY(j), 0, 1)
+    const idx=geometry.index?.array
+    for (let i = 0; i + 2 < (idx?.length??pos.count); i += 3) {
+      if (i%3072===0) yield
+      const a=idx?.[i]??i,b=idx?.[i+1]??i+1,c=idx?.[i+2]??i+2
+      if (coverage && Math.max(coverage.getX(a), coverage.getX(b), coverage.getX(c)) < .15) continue
+      triangles.push({ index: i, arrival: Math.max(at(a), at(b), at(c)) })
     }
-    flow.rockTriangles = triangles.sort((a, b) => a.arrival - b.arrival)
+    flow.rockTriangles = yield* arrivalOrder(triangles)
     flow.triangleCursor = 0
   }
 
@@ -610,26 +648,30 @@ export class FormationSystem {
       this.budgets[i] += dt * rate * (e.process === 'lava' ? .6 : .4 + .6 * Math.sin(local * Math.PI) ** 2)
       for (let n = 0; n < 20 && this.budgets[i] >= 1; n++, this.budgets[i]--) this.spawn(e,progress)
     }
+    const deadline = performance.now() + 3
     for (const flow of this.flows) {
       // Resolve terrain intersections incrementally ahead of the episode;
       // never pause the animation to build a whole conforming ribbon at once.
+      if (performance.now()>=deadline) break
       if (flow.preparation) {
-        const deadline = performance.now() + 3
         do {
           const next = flow.preparation.next()
           if (next.done) {
             flow.mesh.geometry.dispose()
             flow.mesh.geometry = next.value
             flow.preparation = undefined
-            this.prepareRockFootprint(flow)
+            flow.footprint=this.prepareRockFootprint(flow)
             break
           }
         } while (performance.now() < deadline)
       }
+      while (flow.footprint && performance.now()<deadline) {
+        if (flow.footprint.next().done) flow.footprint=undefined
+      }
     }
-    const pending = new Set(this.flows.filter(f => f.preparation).map(f => f.clock))
+    const pending = new Set(this.flows.filter(f => f.preparation || f.footprint).map(f => f.clock))
     for (const flow of this.flows) {
-      if (flow.preparation || flow.clock && pending.has(flow.clock)) {
+      if (flow.preparation || flow.footprint || flow.clock && pending.has(flow.clock)) {
         flow.mesh.visible = false
         continue
       }
@@ -648,7 +690,14 @@ export class FormationSystem {
         flow.frozen = deposited >= 1
       }
       flow.mesh.visible = progress >= flow.event.start && life.fade > 0
-      if (progress < flow.event.start || life.fade <= 0 && flow.frozen) continue
+      if (progress < flow.event.start) continue
+      if (life.fade<=0 && life.progress>=flow.event.end) {
+        this.group.remove(flow.mesh)
+        flow.mesh.geometry.dispose()
+        ;(flow.mesh.material as THREE.Material).dispose()
+        flow.retired=true
+        continue
+      }
       // Linear reveal: the depositional front advances with the event itself.
       const previousReveal = flow.u.uReveal.value
       flow.u.uReveal.value = flow.feedOnly ? Math.min(1, life.reveal / .3)
@@ -693,6 +742,10 @@ export class FormationSystem {
       }
       // Keep the visual crust attached to the live terrain throughout cooling.
       // Fill connected hollows to the downstream spill head, not up the wall.
+      if(this.type.id==='submarine' || flow.poolDepth) continue
+      const version=this.terrain.geometry?.attributes.position.version
+      if (version!==undefined && flow.surfaceVersion===version) continue
+      flow.surfaceVersion=version
       let head = -Infinity
       const heads = flow.center.map(() => 0)
       for (let i = flow.center.length - 1; i >= 0; i--) {
@@ -702,7 +755,7 @@ export class FormationSystem {
       }
       const pos = flow.mesh.geometry.getAttribute('position') as THREE.BufferAttribute
       const uv = flow.mesh.geometry.getAttribute('uv')
-      if (!flow.poolDepth && uv && heads.length >= 2) {
+      if (uv && heads.length >= 2) {
         for (let i = 0; i < pos.count; i++) {
           const t = clamp(uv.getY(i), 0, 1) * (heads.length - 1)
           const j = Math.min(heads.length - 2, Math.floor(t))
@@ -712,6 +765,7 @@ export class FormationSystem {
         pos.needsUpdate = true
       }
     }
+    if (this.flows.some(flow=>flow.retired)) this.flows=this.flows.filter(flow=>!flow.retired)
     for (const e of events) {
       if (e.process!=='extrusion' || progress<e.start || progress>=e.end) continue
       const activity=1-eventProgress(e,progress)
@@ -871,6 +925,7 @@ export class FormationSystem {
 
   dispose() {
     this.clear()
+    for(const material of this.warmupMaterials) material.dispose()
     this.clasts.geometry.dispose()
     ;(this.clasts.material as THREE.Material).dispose()
     this.clasts.dispose()

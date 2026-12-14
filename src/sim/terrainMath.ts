@@ -216,7 +216,7 @@ export function baseHeight(env: EnvironmentDef, x: number, z: number, rv: number
   const proc = proceduralBase(env, x, z, rv)
   const span = demSpan(env.id)
   if (!span) return proc
-  prepareDemDetail(env.id)
+  if (x!==0 || z!==0) prepareDemDetail(env.id)
   let dem = env.id==='rift' ? valleyHeight(x,z)
     : env.water ? coastalDemHeight(env.id, x, z, env.seaLevel) : demHeightClamped(env.id, x, z)
   if (dem === null) return proc

@@ -1,10 +1,13 @@
 import * as THREE from 'three'
 import type { EnvironmentDef, Params, VolcanoType } from '../sim/data'
 import type { Derived } from '../sim/physics'
-import { clamp, fbm2, GLSL_NOISE, mulberry32, smoothstep } from '../lib/noise'
+import { clamp, fbm2, mulberry32, smoothstep } from '../lib/noise'
+import { lavaBanks } from '../sim/lavaChannel'
 import type { AssetLibrary } from './textures'
 import type { Terrain } from './terrain'
-import { laharDimensions, laharRouteSteps } from '../sim/lahar'
+import type { Forest } from './forest'
+import { laharDimensions, laharProfile, laharRouteSteps, lavaSnowContact, meltCatchment, meltTributary } from '../sim/lahar'
+import { debrisMaterial, laharDebris } from './laharDebris'
 import { hasSummitSnow } from '../sim/terrainMath'
 import { fieldAt, fissureRunout, fissureBudget, riftFlowPhase } from '../sim/fissure'
 import { findRimOutlets } from '../sim/outlets'
@@ -18,7 +21,7 @@ import { lavaRadiance } from '../sim/lighting'
 import { linkDaylight } from './daylight'
 import type { SmokeLighting } from './smokeLighting'
 
-function lavaMaterial(assets: AssetLibrary, ownReveal = false, lake = false) {
+function lavaMaterial(assets: AssetLibrary, lake = false) {
   const uniforms: Record<string, THREE.IUniform> = {
     ...THREE.UniformsLib.fog,
     uTime: { value: 0 },
@@ -28,12 +31,13 @@ function lavaMaterial(assets: AssetLibrary, ownReveal = false, lake = false) {
     uWaterline: { value: -1e6 },
     uTemperature: { value: 1140 },
     uDaylight: { value: 1 },
-    uReveal: { value: ownReveal ? 1 : 0 },
+    uReveal: { value: 0 },
     uLake: { value: lake ? 1 : 0 },
     tCrust: { value: assets.crust },
     uSeed: { value: Math.random() * 10 },
   }
   const material = new THREE.ShaderMaterial({
+    defines: lake ? { LAVA_CRUST: 1 } : { LAVA_CRUST: 1, ROUTED_LAVA: 1, ERUPTION_CHANNEL: 1 },
     uniforms,
     vertexShader: lavaVertex,
     fragmentShader: lavaFragment,
@@ -52,7 +56,9 @@ function laharMaterial(assets: AssetLibrary) {
   const uniforms: Record<string, THREE.IUniform> = {
     ...THREE.UniformsLib.fog,
     uTime: { value: 0 },
-    uReveal: { value: 0 },
+    uSun: { value: new THREE.Vector3(0,1,0) },
+    uSunColor: { value: new THREE.Color() },
+    uSnowLine: { value: 0 },
     tCrust: { value: assets.crust },
   }
   const material = new THREE.ShaderMaterial({
@@ -62,16 +68,31 @@ function laharMaterial(assets: AssetLibrary) {
       #include <fog_pars_vertex>
       attribute vec2 aMetric;
       attribute float aPhase;
+      attribute float aShore;
       varying vec2 vUv;
       varying vec2 vMetric;
-      varying float vPhase;
-      varying float vViewDist;
+      varying float vRunout;
+      varying float vAge;
+      varying vec3 vWorld;
+      uniform float uTime;
       void main() {
         vUv = uv;
         vMetric = aMetric;
-        vPhase = aPhase;
-        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-        vViewDist = -mvPosition.z;
+        vRunout=aShore;
+        float edge=abs(uv.x*2.-1.);
+        vAge=uTime-aPhase-uv.y-.18*edge*edge;
+        float head=1.-smoothstep(.04,.65,abs(vAge-.14));
+        float flow=1.-smoothstep(2.,7.,vAge);
+        float run=min(vAge,7.);
+        float swell=sin(aMetric.y*.046-run*1.9+sin(aMetric.x*.09));
+        vec3 p=position;
+        // A blunt boulder-rich head followed by a thinner slurry. The high
+        // water mark survives as two low levees after the core drains.
+        float load=.10+.90*smoothstep(-40.,850.,aMetric.y);
+        p.y+=load*((1.-edge*edge)*(.4+flow*(1.9+.6*swell)+head*4.2)
+           +smoothstep(.55,.84,edge)*(1.-smoothstep(.84,1.,edge))*1.35);
+        vWorld=p;
+        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
         gl_Position = projectionMatrix * mvPosition;
         #include <fog_vertex>
       }
@@ -81,28 +102,82 @@ function laharMaterial(assets: AssetLibrary) {
       #include <fog_pars_fragment>
       varying vec2 vUv;
       varying vec2 vMetric;
-      varying float vPhase;
-      uniform float uTime;
-      uniform float uReveal;
+      varying float vRunout;
+      varying float vAge;
+      varying vec3 vWorld;
+      uniform vec3 uSun,uSunColor;
+      uniform float uSnowLine;
       uniform sampler2D tCrust;
-      ${GLSL_NOISE}
+      // Kilometres of downstream coordinates lose their fractional bits
+      // in a large-multiplier float hash. Hash lattice corners as integers.
+      float mudHash(ivec2 cell) {
+        uint h=uint(cell.x)*1597334677u+uint(cell.y)*3812015801u;
+        h=(h^(h>>16u))*2246822519u;
+        h=(h^(h>>13u))*3266489917u;
+        return float(h^(h>>16u))*(1./4294967296.);
+      }
+      float vnoise(vec2 p){
+        ivec2 i=ivec2(floor(p));
+        vec2 f=fract(p);
+        f=f*f*(3.-2.*f);
+        return mix(mix(mudHash(i),mudHash(i+ivec2(1,0)),f.x),
+          mix(mudHash(i+ivec2(0,1)),mudHash(i+ivec2(1,1)),f.x),f.y);
+      }
       void main() {
-        float rev = clamp((uReveal - vPhase) / max(1.0 - vPhase, 0.001), 0.0, 1.0);
-        float tip = rev - pow(abs(vUv.x - 0.5) * 2.0, 2.0) * 0.04;
-        if (vUv.y > tip) discard;
-        float margin = vfbm(vec2(vMetric.y * 0.0025, vPhase * 9.0));
-        if (min(vUv.x, 1.0 - vUv.x) < 0.03 + margin * 0.14) discard;
-        vec4 c = texture2D(tCrust, vec2(vMetric.x * 0.04, vMetric.y * 0.04 - uTime * 0.09));
-        vec4 d = texture2D(tCrust, vec2(vMetric.x * 0.11 + 0.4, vMetric.y * 0.11 - uTime * 0.16));
-        // Moving bands and suspended sediment distinguish turbulent mud from
-        // a static grey ribbon, with lighter froth at its advancing front.
-        float n = vfbm(vec2(vMetric.x * 0.009, vMetric.y * 0.005 - uTime * 0.035));
-        float surge = sin(vMetric.y * 0.012 - uTime * 0.65 + n * 7.0 + vMetric.x * 0.012);
-        float streak = smoothstep(0.2, 0.8, 0.5 + 0.5 * surge) * (0.35 + n * 0.65);
-        vec3 col = mix(vec3(0.052, 0.048, 0.043), vec3(0.20, 0.185, 0.165), smoothstep(0.18, 0.75, n));
-        col += vec3(0.16, 0.145, 0.125) * streak;
-        float front = smoothstep(tip - 0.035, tip, vUv.y);
-        col = mix(col, vec3(0.34, 0.315, 0.28), front * (0.35 + 0.35 * d.r));
+        vec3 n=cross(dFdx(vWorld),dFdy(vWorld));
+        n*=inversesqrt(max(dot(n,n),1.e-12));
+        if(n.y<0.)n=-n;
+        float edge=abs(2.*vUv.x-1.);
+        float bed=vnoise(vWorld.xz*.043);
+        float age=vAge+.092*(bed-.5);
+        if(age<0. || edge>.88+.12*bed || vRunout<edge*edge*85.+bed*24.) discard;
+        float snow=smoothstep(uSnowLine-310.,uSnowLine+240.,vWorld.y+95.*(bed-.5));
+        float load=smoothstep(-65.,830.,vMetric.y+bed*55.);
+        if(edge>mix(.17,1.,smoothstep(0.,.55,age))+load*.72) discard;
+        float bank=smoothstep(.63,.91,edge+.14*(bed-.5));
+        float head=1.-smoothstep(.06,.57,age);
+        float flow=(1.-smoothstep(2.,7.,age))*(1.-bank*.92);
+        // Time integral of a waning velocity, so grains come to rest without
+        // sliding backwards. The centre runs faster than the coarse margins.
+        float t=clamp(age/7.,0.,1.);
+        float travel=7.*t*(1.-.5*t)*(19.-9.*edge*edge);
+        vec2 q=vec2(vMetric.x,vMetric.y-travel);
+        float roll=vnoise(q*vec2(.032,.051));
+        float silt=vnoise(q*vec2(.125,.022)+vec2(roll*2.,bed));
+        vec3 grit=texture2D(tCrust,q*.034+roll*.065).rgb;
+        float gravel=texture2D(tCrust,vWorld.xz*.093).b;
+        float wet=flow*(.72+.28*roll);
+        vec3 mud=mix(vec3(.062,.044,.031),vec3(.235,.164,.102),.56*roll+.44*silt);
+        vec3 till=mix(vec3(.076,.064,.053),vec3(.28,.236,.189),gravel);
+        vec3 col=mix(till,mud,wet)*(1.+(grit.r-.19)*2.6);
+        // Sediment-laden foam gathers in broken seams on the head and
+        // against banks; low-gradient water behind it stays dark and glossy.
+        float curl=vnoise(q*vec2(.22,.10)+vec2(roll*3.,silt*1.75));
+        // Break the smooth velocity field into fine-scale boiling crests
+        // and angular gravel. Filter subpixel grains on distant reaches.
+        float detail=1.-smoothstep(.25,1.8,length(fwidth(q)));
+        mat2 turn=mat2(.8,.6,-.6,.8);
+        float grain=vnoise(turn*q*1.75+vec2(curl,roll)*2.);
+        float ripple=vnoise(turn*(q*vec2(.45,.84))+2.*vec2(roll,silt));
+        float seam=1.-smoothstep(.008,.095,abs(silt*.46+curl*.25+roll*.19+ripple*.1-.58));
+        float foam=seam*smoothstep(.36,.83,roll+.46*(curl-.5))*smoothstep(.24,.84,ripple);
+        col*=1.+(grain-.5)*detail*.48+(ripple-.5)*.36;
+        col=mix(col,vec3(.042,.036,.032),smoothstep(.66,.84,grain)*detail*(.5+bank*.4));
+        col=mix(col,vec3(.47,.377,.276),foam*flow*(.32+.61*head+.18*bank));
+        // Water initially carries granulated ice and ash. Coarse sediment
+        // takes over as the small rills coalesce and scour the channel bed.
+        float slush=snow*(1.-load);
+        vec3 runoff=mix(vec3(.047,.072,.079),vec3(.205,.239,.235),silt*.7+roll*.3);
+        col=mix(col,runoff,slush*.86);
+        float ice=smoothstep(.56,.77,.5*curl+.3*grain+.2*roll);
+        col=mix(col,vec3(.64,.72,.76),slush*flow*(.64*ice+.32*foam));
+        float lip=smoothstep(.7,.94,edge+.17*(bed-.5))*snow;
+        col=mix(col,vec3(.33,.37,.4)*(.54+.67*gravel),lip*(.56+.39*slush));
+        n=normalize(n+vec3(grit.b+ripple-1.,0.,silt+(grain-.5)*detail-.5)*(.24+.61*flow));
+        vec3 view=normalize(cameraPosition-vWorld);
+        float glint=pow(max(0.,dot(reflect(-uSun,n),view)),26.);
+        col*=.58+.65*max(0.,dot(n,uSun));
+        col+=wet*(uSunColor*glint*.39+vec3(.066,.078,.09)*pow(1.-clamp(dot(n,view),0.,1.),3.));
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -110,9 +185,6 @@ function laharMaterial(assets: AssetLibrary) {
       }
     `,
   })
-  ;(material as any).polygonOffset = true
-  ;(material as any).polygonOffsetFactor = -2
-  ;(material as any).polygonOffsetUnits = -2
   return { material, uniforms }
 }
 
@@ -121,6 +193,12 @@ export class LavaSystem {
   private ribbons: THREE.Mesh[] = []
   private lahars: THREE.Mesh[] = []
   private laharSpray: THREE.Points[] = []
+  private debris: THREE.Mesh[] = []
+  private debrisMat: THREE.ShaderMaterial
+  private laharStart?: number
+  private lastUpdate?:number
+  private lastArrival=0
+  private scour:{points:THREE.Vector3[];arrival:Float32Array;radius:Float32Array;start:number;cursor:number}[]=[]
   private sprayUniforms: Record<string, THREE.IUniform>
   private sprayMaterial: THREE.ShaderMaterial
   private lake: THREE.Mesh | null = null
@@ -133,7 +211,6 @@ export class LavaSystem {
   private temperature = 1140
   private readonly daylightUniform = { value: 1 }
   private terrain: Terrain | null = null
-  private assets: AssetLibrary
   private reveal = 0
   private heat = 0
   private ventY = 0
@@ -159,21 +236,21 @@ export class LavaSystem {
     const heat = clamp(this.heat, 0, 1)
     return {
       lava: this.built && (this.lake || this.ribbons.length) ? this.reveal * heat : 0,
-      lahar: this.lahars.length ? this.lahar.uniforms.uReveal.value * heat : 0,
+      lahar: this.lahars.length ? smoothstep(0,1,this.lahar.uniforms.uTime.value) *
+        (1-smoothstep(this.lastArrival,this.lastArrival+7,this.lahar.uniforms.uTime.value)) : 0,
       steam: this.contactSteam.audioActivity,
     }
   }
 
-  constructor(private scene: THREE.Scene, assets: AssetLibrary) {
-    this.assets = assets
+  constructor(private scene: THREE.Scene, assets: AssetLibrary, private forest?: Forest) {
     this.contactSteam = new ContactSteam(this.group, assets)
     this.main = lavaMaterial(assets, false)
     this.lakeMat = lavaMaterial(assets, true)
     this.lahar = laharMaterial(assets)
+    this.debrisMat=debrisMaterial(this.lahar.uniforms,this.daylightUniform)
     this.sprayUniforms = {
       ...THREE.UniformsLib.fog,
-      uTime: { value: 0 },
-      uReveal: { value: 0 },
+      uTime: this.lahar.uniforms.uTime,
       uScale: { value: 1200 },
       tPuff: { value: assets.puff },
     }
@@ -187,24 +264,24 @@ export class LavaSystem {
         attribute float aAlong;
         attribute float aSeed;
         uniform float uTime;
-        uniform float uReveal;
         uniform float uScale;
         varying float vAlpha;
         varying float vSeed;
         void main() {
-          float behind = uReveal - aAlong;
-          float front = smoothstep(0.0, 0.03, behind) * (1.0 - smoothstep(0.12, 0.23, behind));
-          float churn = fract(uTime * 0.27 + aSeed * 7.31);
+          float behind = uTime - aAlong;
+          float front = smoothstep(0.,.1,behind)*(1.-smoothstep(.35,2.4,behind));
+          float churn = fract(behind*1.16+aSeed*7.31);
           vec3 p = position + vec3(
-            sin(uTime * 1.7 + aSeed * 51.0) * 18.0,
-            churn * (55.0 + aSeed * 85.0),
-            cos(uTime * 1.2 + aSeed * 37.0) * 18.0
+            sin(aSeed*51.)*churn*6.,
+            4.*churn*(1.-churn)*(2.+aSeed*7.),
+            cos(aSeed*37.)*churn*6.
           );
           vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
-          gl_PointSize = clamp((45.0 + aSeed * 95.0 + churn * 80.0) * uScale / max(-mvPosition.z, 1.0), 1.0, 200.0);
+          gl_PointSize = clamp((5.+aSeed*13.+churn*9.)*uScale/max(-mvPosition.z,1.),1.,96.);
           gl_Position = projectionMatrix * mvPosition;
+          if(front<=0.) gl_Position=vec4(2.,2.,2.,1.);
           #include <fog_vertex>
-          vAlpha = front * sin(churn * 3.14159) * 0.2;
+          vAlpha = front * sin(churn * 3.14159) * .48;
           vSeed = aSeed;
         }
       `,
@@ -225,6 +302,10 @@ export class LavaSystem {
         }
       `,
     })
+    // Bind before program warmup, not on the first visible eruption frame.
+    const proxy=new THREE.Mesh(new THREE.BufferGeometry(),[this.lahar.material,this.sprayMaterial])
+    linkDaylight(proxy,this.daylightUniform)
+    proxy.geometry.dispose()
     // Keep the default group order: a nonzero group order overrides the
     // per-object smoke ordering and can put contact steam over the ash column.
     this.group.renderOrder = 0
@@ -244,6 +325,8 @@ export class LavaSystem {
   }
 
   private preparation: Generator<void> | null = null
+  get flowMaterial() { return this.main.material }
+  get mudMaterial() { return this.lahar.material }
 
   build(...args: Parameters<LavaSystem['buildSteps']>) {
     this.reset()
@@ -274,24 +357,19 @@ export class LavaSystem {
     params: Params,
     derived: Derived,
     cameraAzimuth = 0,
+    advanceSeconds = 0,
   ) {
     this.terrain = terrain
     this.temperature = params.temperature
     this.buildSeed = Math.floor(Math.random() * 99999)
 
-    const main = lavaMaterial(this.assets, false)
+    const main = this.main, lake = this.lakeMat
+    main.uniforms.uSeed.value=Math.random()*10
+    lake.uniforms.uSeed.value=Math.random()*10
     main.uniforms.uBasaltField.value=type.id==='fissure' ? 1 : 0
-    const lake = lavaMaterial(this.assets, true, true)
-    if(env.water){
-      // Drape lifts the ribbon five metres for depth precision. Test the
-      // supporting terrain, not the raised display surface.
-      main.uniforms.uWaterline.value=env.seaLevel+5.25
-      lake.uniforms.uWaterline.value=env.seaLevel+.25
-    }
-    this.disposeMaterials()
-    this.main = main
-    this.lakeMat = lake
-    this.lahar = laharMaterial(this.assets)
+    // Drape lifts the ribbon five metres for depth precision.
+    main.uniforms.uWaterline.value=env.water ? env.seaLevel+5.25 : -1e6
+    lake.uniforms.uWaterline.value=env.water ? env.seaLevel+.25 : -1e6
 
     const ventY = terrain.analytic(0, 0)
     this.ventY = ventY
@@ -314,12 +392,13 @@ export class LavaSystem {
     this.craterRadius = crater
     const hasLake = !['fissure', 'maar', 'submarine', 'dome'].includes(type.id)
     const rimFedLake = hasLake && type.id !== 'caldera'
+    const strato=type.id==='strato'
     const outlets = type.id === 'fissure' ? [] : findRimOutlets(
-      (x, z) => terrain.renderedHeight(x, z), crater, 4, hasLake ? undefined : cameraAzimuth,
-      type.id === 'strato' ? 0.48 : 0.7,
+      (x, z) => terrain.renderedHeight(x, z), crater, strato ? 6 : 4, hasLake ? undefined : cameraAzimuth,
+      strato ? .25 : .7,
     )
-    // An open crater drains at its lowest lip. Forcing the third-highest
-    // level suspended a horizontal shelf above the breached north apron.
+    // A sustained surge can overtop nearby saddles within its flow depth.
+    // Never lift the entire lake to reach a high, dry part of the rim.
     const sortedOutlets = [...outlets].sort((a, b) => a.elevation - b.elevation)
     const spillway = sortedOutlets[0]
     const pond = type.id === 'caldera'
@@ -329,7 +408,7 @@ export class LavaSystem {
     const lakeY = type.id === 'caldera'
       ? pond?.level ?? ventY + 3
       : hasLake && spillway
-      ? spillway.elevation + 2
+      ? spillway.elevation + (strato ? 15 : 4)
       : ventY + 3
     this.ventY = lakeY
     this.light.position.set(pond?.x ?? 0, lakeY + 120, pond?.z ?? 0)
@@ -341,6 +420,15 @@ export class LavaSystem {
         if (type.id === 'caldera') { shores[i] = pond?.radius ?? 0; continue }
         const angle = i * Math.PI * 2 / shoreSegments
         const dx = Math.cos(angle), dz = Math.sin(angle)
+        if(strato){
+          // Stop at the first dry bank. In the open breach, fade the lake
+          // into the incoming streams rather than spanning the lower apron.
+          const limit=crater*(.68+.29*(fbm2(dx*3,dz*3,3,2,.5,57)-.5))
+          let r=crater*.16
+          while(r<limit && terrain.renderedHeight(dx*r,dz*r)<lakeY) r+=6
+          shores[i]=Math.min(r+6,limit)
+          continue
+        }
         let crestRadius = crater * 0.45, crestY = -Infinity
         for (let r = crater * 0.35; r <= crater * 1.45; r += 6) {
           const y = terrain.renderedHeight(dx * r, dz * r)
@@ -350,14 +438,25 @@ export class LavaSystem {
         // Bed clipping below removes dry ground within this outer boundary.
         // A vent pool must not include disconnected low apron patches beyond
         // its retaining lip. Downstream lava is the conforming ribbon below.
-        shores[i] = type.id === 'strato' ? Math.min(crestRadius, crater * 0.65) : crestRadius
+        shores[i] = crestRadius
+      }
+      if(strato){
+        // A single ray can see past a boulder to the far bank. Limit how
+        // fast the shoreline can extend past its neighbours to avoid spikes.
+        const banks=shores.slice()
+        for(let i=0;i<shoreSegments;i++){
+          for(let j=-8;j<=8;j++){
+            const near=banks[(i+j+shoreSegments)%shoreSegments]
+            shores[i]=Math.min(shores[i],near+crater*.029*Math.abs(j))
+          }
+        }
       }
     }
     const maxLen = clamp(derived.flowKm * 1000, 300, 32000)
     // Flow width tracks supply and viscosity: a Hawaiian flood is a broad
     // river, a Plinian tongue is a narrow ribbon. Individual flows vary again
     // inside that range so they never read as a row of identical stripes.
-    const widthBase = clamp(64 + Math.sqrt(derived.lavaRate) * 22, 64, type.id === 'strato' ? 72 : 300)
+    const widthBase = clamp(64 + Math.sqrt(derived.lavaRate) * 22, 64, strato ? 120 : 300)
     const contacts: SteamContact[] = []
 
     const owner = this
@@ -424,9 +523,6 @@ export class LavaSystem {
     const overflowing = rimFedLake
       ? sortedOutlets.filter(o => o.elevation <= lakeY)
       : outlets
-    const dryOutlets = rimFedLake
-      ? sortedOutlets.filter(o => o.elevation > lakeY)
-      : []
     // One ribbon per outlet; duplicates z-fight and obscure the channels.
     if (hasLake) count = overflowing.length
     for (let i = 0; i < count; i++) {
@@ -448,10 +544,10 @@ export class LavaSystem {
         sz = outlet.z
         angle = outlet.angle
       }
-      const stratoStream = hasLake && type.id === 'strato'
-      const length = Math.max(stratoStream ? 1400 : 300, maxLen * (0.4 + rnd() * 0.9))
-      const width = widthBase * (stratoStream ? [1, 0.88, 0.92][i % 3] : i === 0 ? 1.15 : 0.4 + rnd() * 1.15)
-      const phase = stratoStream ? i * 0.025 : i === 0 ? 0 : rnd() * 0.2
+      const length = strato ? Math.max(1950+850*rnd(),maxLen*(.8+.55*rnd()))
+        : Math.max(300,maxLen*(.52+rnd()*.92))
+      const width = widthBase * (strato ? (i===0 ? 1.22 : .78+rnd()*.32) : i === 0 ? 1.25 : .55 + rnd() * 1.1)
+      const phase = strato ? i * .037 : i === 0 ? 0 : rnd() * 0.2
       yield* addFlow(sx, sz, angle, length, width, phase)
       // A main flow often splits into a narrower distributary.
       if (!hasLake && rnd() < 0.55) {
@@ -473,7 +569,8 @@ export class LavaSystem {
       let geo: THREE.BufferGeometry
       try {
         geo = yield* clipLakeToBedSteps(source,
-          (x, z) => terrain.renderedHeight(x + (pond?.x ?? 0), z + (pond?.z ?? 0)), lakeY)
+          (x, z) => terrain.renderedHeight(x + (pond?.x ?? 0), z + (pond?.z ?? 0)), lakeY,
+          strato ? crater*.16 : 0)
       } finally {
         source.dispose()
       }
@@ -494,9 +591,9 @@ export class LavaSystem {
     this.built = true
     this.group.visible = true
 
-    // This model's lahars are snowmelt mixed with ash and rock. Their drainage
-    // routes are independent of lava; real lahars can also have rain/lake sources.
+    // Hot lava and eruption-heated catchments can both release snowmelt.
     const summitSnow = hasSummitSnow(env, type, params)
+    this.lahar.uniforms.uSnowLine.value=params.snowLine
     if (summitSnow && type.id !== 'fissure' && type.id !== 'maar') {
       const n = type.id === 'strato' ? 3 : 2
       const laharSize = laharDimensions(maxLen, widthBase, env.snow)
@@ -505,23 +602,39 @@ export class LavaSystem {
       // circumference instead of only the lake outlet. Keep the longest runs
       // that are far apart: mud follows its own valleys, and a lahar should
       // not end as a stub because one basin happened to be enclosed.
-      const distance = Math.max(crater * 2.1, 900)
+      const height=(x:number,z:number)=>terrain.renderedHeight(x,z)
+      const snow=(x:number,z:number)=>terrain.snowReserve(x,z)
       const target = laharSize.length * 0.95
-      const routeFrom = function* (baseAngle: number) {
-        let startAngle = baseAngle
-        let sx = Math.cos(startAngle) * distance
-        let sz = Math.sin(startAngle) * distance
-        let sy = terrain.renderedHeight(sx, sz)
-        for (let k = -3; k <= 3; k++) {
-          if (!k) continue
-          const a = baseAngle + k * 0.045
-          const x = Math.cos(a) * distance, z = Math.sin(a) * distance
-          const y = terrain.renderedHeight(x, z)
-          if (y < sy) { startAngle = a; sx = x; sz = z; sy = y }
+      // Prepare contact surges first, within the existing drainage budget.
+      // The source follows the lava tip; water then finds its own downhill path.
+      const contacts: {point:THREE.Vector3;trigger:number}[]=[]
+      for(const flow of this.thermalRoutes){
+        const i=lavaSnowContact(flow.points,flow.width,crater,snow)
+        if(i<0) continue
+        const point=flow.points[i]
+        const trigger=flow.phase+(flow.finish-flow.phase)*i/(flow.points.length-1)
+        contacts.push({point,trigger})
+      }
+      const sources:THREE.Vector3[]=[]
+      for(const {point,trigger} of contacts.sort((a,b)=>a.trigger-b.trigger)){
+        if(sources.length>=n-1) break
+        if(sources.some(p=>p.distanceTo(point)<180)) continue
+        const drainage=yield* laharRouteSteps(height,point,target,env.water ? env.seaLevel+1 : -Infinity)
+        if(drainage.length<4) continue
+        const pts=drainage.map(p=>new THREE.Vector3(p.x,p.y,p.z))
+        const mesh=yield* this.ribbonSteps(pts,laharWidth*.76,rnd,this.lahar.material,0,false,false,
+          {trigger,advanceSeconds})
+        if(mesh){
+          sources.push(point)
+          this.lahars.push(mesh)
+          this.group.add(mesh)
         }
-        const start = new THREE.Vector3(sx, sy, sz)
-        const drainage = yield* laharRouteSteps((x, z) => terrain.renderedHeight(x, z),
-          start, target, env.water ? env.seaLevel + 1 : -Infinity)
+      }
+      const remaining=n-sources.length
+      const routeFrom = function* (baseAngle: number) {
+        const start=meltCatchment(baseAngle,crater,type.profile.radius,height,snow)
+        if (!start) return []
+        const drainage = yield* laharRouteSteps(height,start,target,env.water ? env.seaLevel + 1 : -Infinity)
         return drainage.map(p => new THREE.Vector3(p.x, p.y, p.z))
       }
       const candidates: { angle: number; reach: number; pts: THREE.Vector3[] }[] = []
@@ -530,7 +643,11 @@ export class LavaSystem {
         const pts = yield* routeFrom(angle)
         if (pts.length < 4) continue
         const first = pts[0], last = pts[pts.length - 1]
-        candidates.push({ angle, reach: Math.hypot(last.x - first.x, last.z - first.z), pts })
+        // A hot lava channel has already consumed its local snow supply.
+        // Prefer another catchment even if the shared valley runs farther.
+        const occupied=this.thermalRoutes.some(flow=>flow.points.some(p=>
+          Math.hypot(p.x-first.x,p.z-first.z)<flow.width*.75+65))
+        if(!occupied) candidates.push({ angle, reach: Math.hypot(last.x - first.x, last.z - first.z), pts })
       }
       const nearLava = (a: number) => outlets.some(o =>
         Math.abs(Math.atan2(Math.sin(o.angle - a), Math.cos(o.angle - a))) < 0.5)
@@ -546,7 +663,7 @@ export class LavaSystem {
       }
       const chosen: typeof candidates = []
       for (const c of candidates) {
-        if (chosen.length >= n) break
+        if (chosen.length >= remaining) break
         if (chosen.some(s => gap(c.angle, s) < 1.0)) continue
         // Separate destinations as well as sources: on this terrain several
         // gullies can funnel into one basin, which would read as a single
@@ -558,7 +675,7 @@ export class LavaSystem {
       // Even an unusually enclosed flank keeps its mud hazard; relax the
       // separation only if the best runs were too close together.
       for (const c of candidates) {
-        if (chosen.length >= n) break
+        if (chosen.length >= remaining) break
         if (chosen.includes(c)) continue
         if (chosen.some(s => gap(c.angle, s) < 0.7)) continue
         if (chosen.some(s => endGap(c, s) < 1600)) continue
@@ -566,42 +683,80 @@ export class LavaSystem {
       }
       for (let i = 0; i < chosen.length; i++) {
         const pts = chosen[i].pts
+        const feeders:THREE.Mesh[]=[]
+        for(const side of [-1,1]){
+          const path=meltTributary(pts[0],side,crater,height,snow)
+          if(path.length<4) continue
+          const channel=yield* this.ribbonSteps(path.map(p=>new THREE.Vector3(p.x,p.y,p.z)),
+            12+rnd()*13,rnd,this.lahar.material,0,false,true)
+          if(channel) feeders.push(channel)
+        }
         const mesh = yield* this.ribbonSteps(
           pts,
           laharWidth * (0.7 + rnd() * 0.7),
           rnd,
           this.lahar.material,
-          0.04 + i * 0.07,
+          i * .65+(feeders.length ? 1.65 : 0),
         )
         if (mesh) {
+          for(const feeder of feeders){
+            feeder.geometry.attributes.aPhase.array.fill(mesh.geometry.attributes.aPhase.getX(0)-1.65)
+            this.lahars.push(feeder)
+            this.group.add(feeder)
+          }
           this.lahars.push(mesh)
           this.group.add(mesh)
-          this.addLaharSpray(pts, laharWidth, rnd)
-        }
+        } else for(const feeder of feeders) feeder.geometry.dispose()
       }
     }
   }
 
-  private addLaharSpray(pts: THREE.Vector3[], width: number, rnd: () => number) {
-    const positions: number[] = []
+  private *addLaharDebris(pts: THREE.Vector3[], positions:Float32Array, columns:number,
+    arrival:Float32Array, start:number, rnd: () => number) {
+    const blocks:number[]=[], drift:number[]=[]
+    const spray: number[] = []
     const along: number[] = []
     const seeds: number[] = []
-    for (let i = 1; i < pts.length; i += 3) {
+    for (let i = 1; i < pts.length-1; i++) {
+      if(i%32===0) yield
       const prev = pts[i - 1]
       const next = pts[Math.min(pts.length - 1, i + 1)]
       const dx = next.x - prev.x, dz = next.z - prev.z
       const len = Math.hypot(dx, dz) || 1
-      for (let j = 0; j < 3; j++) {
-        const offset = (rnd() - 0.5) * width * 0.65
-        const x = pts[i].x - dz / len * offset
-        const z = pts[i].z + dx / len * offset
-        positions.push(x, this.terrain!.renderedHeight(x, z) + 12, z)
-        along.push(i / (pts.length - 1))
-        seeds.push(rnd())
+      // Use the bank-constrained cross sections, not the nominal channel
+      // width: in a narrow gorge debris must not land up on the ridge.
+      const load=smoothstep(0,12,i)
+      for (let j = 0; j < Math.floor(11*load); j++) {
+        const across=j<2 ? (j===0 ? .08 : .84)+rnd()*.08 : .14+rnd()*.72
+        const col=across*(columns-1), ix=Math.floor(col)
+        const k=(i*columns+ix)*3
+        const t=rnd()
+        const nextRow=k+columns*3
+        const x=positions[k]*(1-t)+positions[nextRow]*t+
+          ((positions[k+3]-positions[k])*(1-t)+(positions[nextRow+3]-positions[nextRow])*t)*(col-ix)
+        const z=positions[k+2]*(1-t)+positions[nextRow+2]*t+
+          ((positions[k+5]-positions[k+2])*(1-t)+(positions[nextRow+5]-positions[nextRow+2])*t)*(col-ix)
+        const y=this.terrain!.renderedHeight(x,z)
+        const edge=2*across-1
+        const at=start+arrival[i]+(arrival[i+1]-arrival[i])*t+.18*edge*edge
+        const step=(j<2 ? 2 : 6+rnd()*10)/len
+        const rise=this.terrain!.renderedHeight(x+dx*step,z+dz*step)-y
+        if(load>.65) {
+          blocks.push(x,y,z,at)
+          drift.push(dx*step,rise,dz*step,rnd())
+        }
+        if(j>=2 && j<=6 || (j<2 && rnd()<.6)) {
+          spray.push(x,y+4.5*load,z)
+          along.push(at)
+          seeds.push(rnd())
+        }
       }
     }
+    const debris=laharDebris(blocks,drift,this.debrisMat)
+    this.debris.push(debris)
+    this.group.add(debris)
     const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(spray, 3))
     geometry.setAttribute('aAlong', new THREE.Float32BufferAttribute(along, 1))
     geometry.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 1))
     const points = new THREE.Points(geometry, this.sprayMaterial)
@@ -623,8 +778,9 @@ export class LavaSystem {
     const terrain = this.terrain!
     const pts: THREE.Vector3[] = [start.clone()]
     const step = 26
-    let dirX = Math.cos(angle)
-    let dirZ = Math.sin(angle)
+    const feedX=Math.cos(angle),feedZ=Math.sin(angle)
+    let dirX = feedX
+    let dirZ = feedZ
     let p = start.clone()
     if (isWaterContact(env, p.x, p.z, p.y)) {
       const ground = terrain.renderedHeight(p.x, p.z)
@@ -657,8 +813,11 @@ export class LavaSystem {
       // A new vent is a local minimum: an unconstrained gradient turns a
       // spill back into the pool and folds the ribbon into bright loops.
       const outward = kind === 'strato' && rlen < this.craterRadius * 2 ? 1.3 : 0.6
-      dx = dx * 0.8 + (p.x / rlen) * outward + (rnd() - 0.5) * 0.32
-      dz = dz * 0.8 + (p.z / rlen) * outward + (rnd() - 0.5) * 0.32
+      // Retain some outlet momentum across the broad apron. Once on the
+      // lower flank, local drainage takes over from the spreading sheet.
+      const momentum=kind==='strato' ? 1-smoothstep(2.4,4.6,rlen/this.craterRadius) : 0
+      dx = dx * 0.8 + (p.x / rlen) * outward + feedX*momentum + (rnd() - 0.5) * 0.32
+      dz = dz * 0.8 + (p.z / rlen) * outward + feedZ*momentum + (rnd() - 0.5) * 0.32
 
       dirX = dirX * 0.62 + dx * 0.38
       dirZ = dirZ * 0.62 + dz * 0.38
@@ -700,6 +859,8 @@ export class LavaSystem {
     material: THREE.Material = this.main.material,
     phase = 0,
     connected = false,
+    feeder = false,
+    contact?:{trigger:number;advanceSeconds:number},
   ) {
     const n = pts.length
     if (n < 4) return null
@@ -710,10 +871,17 @@ export class LavaSystem {
     if (total < 30) return null
 
     const columns = Math.max(9, Math.min(25, Math.ceil(width / 18) | 1))
+    const profile=material===this.lahar.material ? laharProfile(pts) : undefined
+    if(profile && feeder) {
+      const duration=profile.arrival[n-1]
+      for(let i=0;i<n;i++) profile.arrival[i]*=1.65/duration
+    }
     const positions = new Float32Array(n * columns * 3)
     const uvs = new Float32Array(n * columns * 2)
     const metric = new Float32Array(n * columns * 2)
     const phases = new Float32Array(n * columns)
+    const runout = new Float32Array(n * columns)
+    const scourRadius = new Float32Array(n)
     const indices: number[] = []
     let acc = 0
 
@@ -729,20 +897,18 @@ export class LavaSystem {
       if (i > 0) acc += pts[i].distanceTo(pts[i - 1])
       const t = i / (n - 1)
       const sourceDistance = Math.min(1, acc / Math.max(40, width * 0.65))
-      const roundedSource = connected
+      const roundedSource = connected || (profile && !feeder)
         ? 1 : Math.sqrt(Math.max(0, 1 - (1 - sourceDistance) ** 2))
-      const muddy = material === this.lahar.material
-      const taper = (muddy ? .65 + .55 * smoothstep(0, 1, t)
-        : 1 - Math.pow(t, 2.1) * .72) * roundedSource
-      // Two independent edges with coherent noise: lava lobes out around
-      // obstacles and leaves a ragged, cooled margin instead of a clean
-      // parallel-sided strip.
+      // The draped envelope includes room for breakouts at the advancing toe.
       const edgeNoise = fbm2(pts[i].x * 0.0045, pts[i].z * 0.0045, 3, 2.05, 0.5, 17)
-      const wobble = 1 + Math.sin(acc * 0.006 + width * 0.02) * 0.12
-      const half = (width * taper * wobble) / 2
-      let halfL = half * (0.68 + edgeNoise * 0.7)
-      let halfR = half * (0.68 + (1 - edgeNoise) * 0.7)
-      if (muddy) {
+      let halfL:number,halfR:number
+      if (profile) {
+        // Initially a slushy stream, not a valley-wide wall of debris.
+        const entrained=contact ? .48+.52*smoothstep(0,720,acc) : .13+.87*smoothstep(0,1250,acc)
+        const taper=feeder ? .48+.52*t : profile.spread[i]*(.65+.55*smoothstep(0,1,t))*entrained
+        const wobble=feeder ? .93+.26*Math.sin(acc*.057+width)+.15*Math.cos(acc*.133)
+          : 1+Math.sin(acc*.006+width*.02)*.12
+        const half=width*taper*roundedSource*wobble*.5
         const bank = (extent: number, sign: number) => {
           const level = pts[i].y + Math.min(30, 8 + width * .025)
           if (this.terrain!.renderedHeight(pts[i].x + px * extent * sign,
@@ -756,7 +922,16 @@ export class LavaSystem {
           }
           return low
         }
-        halfL = bank(halfL, 1); halfR = bank(halfR, -1)
+        halfL=bank(half*(.68+edgeNoise*.7),1)
+        halfR=bank(half*(.68+(1-edgeNoise)*.7),-1)
+        scourRadius[i]=Math.max(50,(halfL+halfR)*.84)
+      } else {
+        const p=pts[i], probe=width*.48
+        const left=this.terrain!.renderedHeight(p.x+px*probe,p.z+pz*probe)-p.y
+        const right=this.terrain!.renderedHeight(p.x-px*probe,p.z-pz*probe)-p.y
+        const banks=lavaBanks(width,(prev.y-next.y)/tl,t,total-acc,left,right,(edgeNoise-.5)*.64)
+        halfL=banks.left*roundedSource
+        halfR=banks.right*roundedSource
       }
       for (let j = 0; j < columns; j++) {
         const across = j / (columns - 1)
@@ -769,10 +944,12 @@ export class LavaSystem {
           (material === this.main.material ? 10 : 7) + Math.sin(across * Math.PI) * 3
         positions[v * 3 + 2] = z
         uvs[v * 2] = across
-        uvs[v * 2 + 1] = t
-        metric[v * 2] = (halfL + halfR) * across
-        metric[v * 2 + 1] = acc
+        uvs[v * 2 + 1] = profile ? profile.arrival[i] : t
+        metric[v * 2] = -offset
+        metric[v * 2 + 1] = feeder ? acc-total : acc
         phases[v] = phase
+        // For lava, convert reveal progress into local channel widths.
+        runout[v]=profile ? (feeder ? 1e4 : total-acc) : width/total
         if (i < n - 1 && j < columns - 1) {
           indices.push(v, v + columns, v + 1, v + 1, v + columns, v + columns + 1)
         }
@@ -784,18 +961,31 @@ export class LavaSystem {
     geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
     geo.setAttribute('aMetric', new THREE.BufferAttribute(metric, 2))
     geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1))
-    geo.setAttribute('aShore', new THREE.BufferAttribute(new Float32Array(n * columns), 1))
+    geo.setAttribute('aShore', new THREE.BufferAttribute(runout, 1))
     geo.setIndex(indices)
-    geo.computeVertexNormals()
+    if (!profile) geo.computeVertexNormals()
 
     let surface: THREE.BufferGeometry
     try {
       surface = yield* drapeGeometrySteps(geo, (a, b, c, d) => this.terrain!.iterateSurfaceTriangles(a, b, c, d),
-        material === this.main.material ? 5 : 6)
+        profile ? .38 : 5, !profile)
     } finally {
       geo.dispose()
     }
     const mesh = new THREE.Mesh(surface, material)
+    if(profile && !feeder) {
+      // Start only once the draped geometry is ready, even if a long valley
+      // took several animation frames to prepare.
+      // Both the reveal and mud clock advance in simulation seconds. Account
+      // for work already completed during preparation and a short mixing lag.
+      const delay=contact ? Math.max(0,contact.trigger-Math.max(.05,this.reveal))*contact.advanceSeconds : phase
+      const start=this.lahar.uniforms.uTime.value+delay+.3
+      this.scour.push({points:pts,arrival:profile.arrival,radius:scourRadius,start,cursor:0})
+      surface.attributes.aPhase.array.fill(start)
+      this.lastArrival=Math.max(this.lastArrival,start+profile.arrival[n-1])
+      if(this.forest) yield* this.forest.inundate(positions,columns,profile.arrival,start)
+      yield* this.addLaharDebris(pts,positions,columns,profile.arrival,start,rnd)
+    }
     mesh.frustumCulled = false
     mesh.renderOrder = 2
     return mesh
@@ -805,10 +995,6 @@ export class LavaSystem {
     this.reveal = clamp(v, 0, 1)
     this.main.uniforms.uReveal.value = this.reveal
     this.lakeMat.uniforms.uReveal.value = clamp(this.reveal * 5, 0, 1)
-    // Lahars lag the lava: the snow has to melt and mix before the flow front
-    // reaches the gullies.
-    this.lahar.uniforms.uReveal.value = clamp((this.reveal - 0.05) / 0.55, 0, 1)
-    this.sprayUniforms.uReveal.value = this.lahar.uniforms.uReveal.value
     for (const flow of this.thermalRoutes) {
       const local = clamp((this.reveal - flow.phase) / Math.max(.001, flow.finish - flow.phase), 0, 1)
       if (local <= 0) continue
@@ -837,14 +1023,15 @@ export class LavaSystem {
     this.light.intensity = thermal.power * this.reveal * 2.3e5
   }
 
-  setDaylight(value: number) {
+  setDaylight(value: number, sun?: THREE.DirectionalLight, direction?:THREE.Vector3) {
+    if (sun && direction) {
+      this.lahar.uniforms.uSun.value.copy(direction)
+      this.lahar.uniforms.uSunColor.value.copy(sun.color).multiplyScalar(sun.intensity/3.6)
+    }
     this.daylightUniform.value = value
     this.main.uniforms.uDaylight.value = value
     this.lakeMat.uniforms.uDaylight.value = value
     this.contactSteam.setDaylight(value)
-    // Materials are replaced when an eruption's preparation starts.
-    for (const mesh of this.lahars) linkDaylight(mesh, this.daylightUniform)
-    for (const points of this.laharSpray) linkDaylight(points, this.daylightUniform)
   }
 
   setSmokeLighting(lighting: SmokeLighting) {
@@ -852,10 +1039,24 @@ export class LavaSystem {
   }
 
   update(time: number, pointScale = 1200) {
-    this.main.uniforms.uTime.value = time
-    this.lakeMat.uniforms.uTime.value = time
-    this.lahar.uniforms.uTime.value = time
-    this.sprayUniforms.uTime.value = time
+    // Integrate mobility instead of scaling absolute time, so the crust
+    // slows to a stop without reversing as the melt loses heat.
+    const dt=Math.max(0,time-(this.lastUpdate??time))
+    this.lastUpdate=time
+    this.main.uniforms.uTime.value+=dt*smoothstep(.28,.86,this.heat)
+    this.lakeMat.uniforms.uTime.value=this.main.uniforms.uTime.value
+    // Allow snowmelt to mix with ash before the first surge is released.
+    if (this.built && this.reveal>.05) this.laharStart ??= time
+    this.lahar.uniforms.uTime.value=this.laharStart===undefined ? 0 : time-this.laharStart
+    for(const path of this.scour) {
+      while(path.cursor<path.points.length &&
+        this.lahar.uniforms.uTime.value>=path.start+path.arrival[path.cursor]){
+        const i=path.cursor++,p=path.points[i]
+        if(p.y>this.lahar.uniforms.uSnowLine.value-480)
+          this.terrain?.meltSnowAlongLava(p.x,p.z,path.radius[i])
+      }
+    }
+    this.forest?.setMudTime(this.lahar.uniforms.uTime.value)
     this.sprayUniforms.uScale.value = pointScale
     this.contactSteam.update(time, this.reveal, this.heat, pointScale)
     const thermal = lavaRadiance(this.heat, this.temperature)
@@ -908,6 +1109,17 @@ export class LavaSystem {
       m.geometry.dispose()
     }
     this.lahars = []
+    this.laharStart=undefined
+    this.lastUpdate=undefined
+    this.main.uniforms.uTime.value=this.lakeMat.uniforms.uTime.value=0
+    this.scour=[]
+    this.forest?.clearMud()
+    this.lahar.uniforms.uTime.value=this.lastArrival=0
+    for(const mesh of this.debris) {
+      this.group.remove(mesh)
+      mesh.geometry.dispose()
+    }
+    this.debris=[]
     for (const points of this.laharSpray) {
       this.group.remove(points)
       points.geometry.dispose()
@@ -934,6 +1146,7 @@ export class LavaSystem {
   dispose() {
     this.reset()
     this.disposeMaterials()
+    this.debrisMat.dispose()
     this.sprayMaterial.dispose()
     this.contactSteam.dispose()
     this.scene.remove(this.group)

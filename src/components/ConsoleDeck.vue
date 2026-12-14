@@ -22,21 +22,23 @@ watch(() => state.phase, (phase, previous) => {
   } else steamBurst.value = 0
 })
 onBeforeUnmount(() => window.clearTimeout(steamTimer))
-const busy = computed(() => state.phase === 'forming' || state.phase === 'erupting')
+const busy = computed(() => !!state.survey || state.phase === 'forming' || state.phase === 'erupting')
 const canErupt = computed(() => state.phase === 'armed' || state.phase === 'aftermath')
 const progress = computed(() => Math.min(100, Math.max(0, Math.round(state.telemetry.progress * 100))))
-const label = computed(() => ({
+const label = computed(() => state.survey ? 'Preparing site' : ({
   idle: 'Ready to form', forming: 'Building the volcano', armed: 'Ready to erupt',
   erupting: 'Eruption in progress', aftermath: 'Sequence complete',
 })[state.phase])
-const description = computed(() => ({
+const description = computed(() => state.survey ? ({
+  terrain: 'Mapping the terrain…', water: 'Tracing waterways…', forest: 'Placing vegetation…',
+})[state.survey] : ({
   idle: 'Choose a location, then begin.',
   forming: formationStage(state.typeId, state.telemetry.progress).label,
   armed: `${state.derived.style} eruption predicted`,
   erupting: `${state.derived.style} · ${progress.value}% complete`,
   aftermath: 'Observe the deposits or begin again.',
 })[state.phase])
-const buttonLabel = computed(() => ({
+const buttonLabel = computed(() => state.survey ? 'Loading…' : ({
   idle: 'Form', forming: 'Forming…', armed: 'Erupt',
   erupting: 'Erupting…', aftermath: 'Erupt',
 })[state.phase])
@@ -53,14 +55,21 @@ function run() { if (!busy.value) canErupt.value ? actions.erupt() : actions.for
     </div>
     <UiLcdDisplay
       class="sequence-status"
-      :value="label"
-      :label="description"
+      :value="state.surveyFailed ? 'Site unavailable' : label"
+      :label="state.surveyFailed ? 'Previous view restored. Try again.' : description"
       :detail-title="state.phase === 'forming' ? `Geological time-lapse: ${formationStage(state.typeId, state.telemetry.progress).explanation}` : undefined"
     />
     <div class="sequence-actions">
       <button class="secondary-button reset-button" :disabled="busy || state.phase === 'idle'" title="Reset location (R)" @click="actions.reset()"><UiIcon name="reset" /><span>Reset</span></button>
       <UiPerspectiveLever :loading="busy" :label="buttonLabel" :action-text="buttonLabel" :shortcut="canErupt ? 'E' : 'F'" @activate="run" />
     </div>
-    <div v-if="busy" class="sequence-progress" role="progressbar" :aria-label="state.phase === 'forming' ? 'Formation progress' : 'Eruption progress'" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: progress + '%' }"></i></div>
+    <div v-if="state.survey" class="sequence-progress" role="progressbar" aria-label="Preparing site"><i class="survey-progress"></i></div>
+    <div v-else-if="busy" class="sequence-progress" role="progressbar" :aria-label="state.phase === 'forming' ? 'Formation progress' : 'Eruption progress'" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: progress + '%' }"></i></div>
   </footer>
 </template>
+
+<style scoped>
+.sequence-progress .survey-progress { width: 36%; animation: survey 1.5s ease-in-out infinite alternate; }
+@keyframes survey { to { transform: translateX(177%); } }
+@media (prefers-reduced-motion: reduce) { .sequence-progress .survey-progress { animation: none; } }
+</style>

@@ -195,6 +195,16 @@ function boxBlur(src: Float32Array, width: number, height: number, radius: numbe
   return out
 }
 
+export function currentDemDetail() {
+  return {detail, distance:coastal?.distance}
+}
+
+export function installDemDetail(id:string,sea:number,data:ReturnType<typeof currentDemDetail>) {
+  detail=data.detail
+  const tile=REG.get(id)
+  coastal=tile && data.distance ? {tile,sea,distance:data.distance} : null
+}
+
 /**
  * A real DEM at ~45 m spacing reads as a soft clay model when the mesh is
  * finer than the survey. Precompute two unsharp layers so ridgelines and
@@ -248,9 +258,26 @@ function sampleAnomaly(t: DemTile, arr: Int16Array, x: number, z: number) {
 
 /** Survey sharpening layers for the active site, in metres of relief. */
 export function demDetail(id: string, x: number, z: number): { fine: number; broad: number } | null {
-  if (!detail || detail.id !== id) return null
   const t = REG.get(id)
   if (!t) return null
+  if (!detail || detail.id !== id) {
+    // The hazard readout asks for the summit before the new site has been
+    // surveyed. Only the four centre samples and their blur kernels matter.
+    if (x!==0 || z!==0) return null
+    const local=(radius:number)=>{
+      const n=2*radius+1
+      const anomaly=(i:number,j:number)=>{
+        let sum=0
+        for(let y=j-radius;y<=j+radius;y++) for(let x=i-radius;x<=i+radius;x++)
+          sum+=t.data[Math.max(0,Math.min(t.height-1,y))*t.width+Math.max(0,Math.min(t.width-1,x))]
+        return Math.round((t.data[j*t.width+i]-sum/(n*n))*4)/4
+      }
+      const lo=Math.floor((t.width-1)/2),hi=Math.floor(t.width/2)
+      const top=Math.floor((t.height-1)/2),bottom=Math.floor(t.height/2)
+      return (anomaly(lo,top)+anomaly(hi,top)+anomaly(lo,bottom)+anomaly(hi,bottom))/4
+    }
+    return {fine:local(2),broad:local(7)}
+  }
   return {
     fine: sampleAnomaly(t, detail.fine, x, z),
     broad: sampleAnomaly(t, detail.broad, x, z),

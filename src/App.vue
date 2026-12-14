@@ -3,6 +3,10 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { VolcanoScene } from './three/VolcanoScene'
 import { attachScene, state, actions, typeNow, envNow, type SceneBridge, type Phase, type Quality } from './sim/store'
 import type { VolcanoKind } from './sim/data'
+import { demTile } from './sim/dem'
+import { getLandCoverTile } from './sim/landcover'
+import { currentCraterSurvey } from './sim/craterSurvey'
+import type { SiteRequest, SiteResult } from './three/site.worker'
 import { disposeAudio, enableAudio, setAudioEnabled, thunk } from './lib/audio'
 import TopBar from './components/TopBar.vue'
 import SpecimenDrawer from './components/SpecimenDrawer.vue'
@@ -42,6 +46,8 @@ async function onInspectorKey(event: KeyboardEvent) {
   document.getElementById(`inspector-tab-${inspectorTab.value}`)?.focus()
 }
 let scene: VolcanoScene | null = null
+let surveyWorker: Worker | undefined
+let surveySnowLine: number
 let stopGlassPanels: (() => void) | undefined
 
 function bridgeFor(s: VolcanoScene): SceneBridge {
@@ -60,7 +66,47 @@ function bridgeFor(s: VolcanoScene): SceneBridge {
       s.setRoam(state.roam)
     },
     setScene(kind, env, params) {
-      s.setScene(kind, env, params)
+      if (!state.booted) return s.setScene(kind,env,params)
+      // Superseding a selection stops the CPU work as well as its callback.
+      surveyWorker?.terminate()
+      s.queueSite()
+      state.survey='terrain'
+      surveySnowLine=params.snowLine
+      let worker: Worker
+      const failed=()=>{
+        if (worker!==surveyWorker) return
+        worker.terminate()
+        surveyWorker=undefined
+        actions.surveyError()
+      }
+      try {
+        worker=new Worker(new URL('./three/site.worker.ts',import.meta.url),{type:'module'})
+        surveyWorker=worker
+        worker.onerror=worker.onmessageerror=failed
+        worker.postMessage({id:env.id,kind,params:{...params},dem:demTile(env.id),
+          cover:getLandCoverTile(env.id),crater:currentCraterSurvey()} satisfies SiteRequest)
+      } catch (error) {
+        console.error('Unable to start site survey',error)
+        surveyWorker?.terminate()
+        surveyWorker=undefined
+        queueMicrotask(actions.surveyError)
+        return
+      }
+      worker.onmessage=({data}:MessageEvent<SiteResult|'water'|'forest'>)=>{
+        if (worker!==surveyWorker) return
+        if (typeof data==='string') {
+          state.survey=data
+          return
+        }
+        worker.terminate()
+        s.queueSite(()=>{
+          surveyWorker=undefined
+          s.setScene(kind,env,state.params,data)
+          s.setHour(state.hour)
+          s.setAtmosphere(state.weather,state.fogDensity,state.fogColor)
+          state.survey=''
+        },data)
+      }
     },
     setVolcano(kind, params) {
       s.setVolcano(kind, params)
@@ -69,12 +115,18 @@ function bridgeFor(s: VolcanoScene): SceneBridge {
       s.setEnvironment(env)
     },
     updateParams(params) {
+      if (state.survey) {
+        if (params.snowLine!==surveySnowLine) this.setScene(state.typeId,envNow(),params)
+        return
+      }
       s.updateParams(params)
     },
     setHour(hour) {
+      if (state.survey) return
       s.setHour(hour)
     },
     setAtmosphere(weather, density, color) {
+      if (state.survey) return
       s.setAtmosphere(weather, density, color)
     },
     setQuality(q: Quality) {
@@ -241,6 +293,8 @@ function onKey(e: KeyboardEvent) {
 onMounted(() => window.addEventListener('keydown', onKey))
 
 onBeforeUnmount(() => {
+  surveyWorker?.terminate()
+  surveyWorker=undefined
   stopGlassPanels?.()
   window.removeEventListener('keydown', onKey)
   window.clearTimeout(hintTimer)

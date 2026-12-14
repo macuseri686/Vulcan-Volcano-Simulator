@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { packGeometry, unpackGeometry } from './siteBuffers'
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 import type { EnvironmentDef, Params, VolcanoType } from '../sim/data'
 import { fbm2, GLSL_NOISE, mulberry32 } from '../lib/noise'
@@ -28,8 +29,8 @@ export class Landscape {
   private radius = 0
   private isFissure = false
 
-  constructor(private terrain: Terrain, assets: AssetLibrary) {
-    this.waterNormal = assets.waterNormal.clone()
+  constructor(private terrain: Terrain, assets?: AssetLibrary) {
+    this.waterNormal = assets?.waterNormal.clone() ?? new THREE.Texture()
     this.waterNormal.wrapS = this.waterNormal.wrapT = THREE.RepeatWrapping
     this.waterNormal.repeat.set(0.005, 0.005)
     this.waterNormal.needsUpdate = true
@@ -83,7 +84,7 @@ export class Landscape {
           #endif`)
     }
     this.bankMaterial = new THREE.MeshStandardMaterial({
-      map: assets.textures.sand.albedo, vertexColors: true, transparent: true,
+      map: assets?.textures.sand.albedo ?? null, vertexColors: true, transparent: true,
       depthWrite: false, roughness: 0.98, side: THREE.DoubleSide,
       polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
     })
@@ -129,10 +130,34 @@ export class Landscape {
     return mesh
   }
 
-  build(env: EnvironmentDef, type: VolcanoType, params: Params) {
+  packSite() {
+    return this.group.children.map(child=>{
+      const mesh=child as THREE.Mesh
+      return {geometry:packGeometry(mesh.geometry), coast:mesh===this.coastDetail,
+        bank:mesh.material===this.bankMaterial, order:mesh.renderOrder}
+    })
+  }
+
+  build(env: EnvironmentDef, type: VolcanoType, params: Params, site?:ReturnType<Landscape['packSite']>) {
     this.clear()
     this.radius = type.profile.radius
     this.isFissure = type.id === 'fissure'
+    if (site) {
+      for (const {geometry,coast,bank,order} of site) {
+        const mesh=new THREE.Mesh(unpackGeometry(geometry),
+          coast ? this.terrain.material : bank ? this.bankMaterial : this.streamMaterial)
+        mesh.frustumCulled=false
+        mesh.renderOrder=order
+        if (coast) {
+          mesh.castShadow=mesh.receiveShadow=true
+          mesh.customDepthMaterial=this.terrain.mesh.customDepthMaterial
+          this.coastDetail=mesh
+          this.terrain.setCoastReady(true)
+        }
+        this.group.add(mesh)
+      }
+      return
+    }
     const rnd = mulberry32(7801 + env.id.length * 193)
     const observed = hasLandCover(env.id)
     // The Naivasha gorge has seasonal dry washes, not perennial blue streams.

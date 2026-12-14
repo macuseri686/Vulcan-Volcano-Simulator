@@ -1,5 +1,96 @@
 import { clamp } from '../lib/noise'
 
+type Bed = (x:number,z:number)=>number
+type Point = {x:number;y:number;z:number}
+
+/** Integrate retained snow swept up by the advancing front. Ignore the
+ * already hot vent and let isolated patches drain away between snowfields. */
+export function lavaSnowContact(points:Point[],width:number,crater:number,snow:Bed) {
+  let reserve=0
+  for(let i=1;i<points.length;i++){
+    const a=points[i-1],b=points[i]
+    if(Math.hypot(b.x,b.z)<crater*1.9) continue
+    const dx=b.x-a.x,dz=b.z-a.z,step=Math.hypot(dx,dz)
+    if(step<.001) continue
+    const scale=width*.27/step
+    const pack=.5*snow(b.x,b.z)+.25*(snow(b.x-dz*scale,b.z+dx*scale)+snow(b.x+dz*scale,b.z-dx*scale))
+    reserve=reserve*Math.exp(-step/145)+Math.max(0,pack-.1)*width*step
+    if(pack>.18 && reserve>=2300 && b.y<a.y) return i
+  }
+  return -1
+}
+
+/** Look for retained snow in a drainage hollow outside the hot crater rim.
+ * The bare summit and dry, wind-scoured shoulders are not meltwater sources. */
+export function meltCatchment(angle:number, crater:number, radius:number, height:Bed, snow:Bed) {
+  const inner=Math.max(260,crater*2.06,radius*.16)
+  const span=Math.min(1250,Math.max(260,radius*.19))
+  let best:Point|undefined, score=-Infinity
+  for(let i=0;i<=10;i++) for(let j=-4;j<=4;j++) {
+    const a=angle+j*.049,r=inner+span*i/10
+    const dx=Math.cos(a),dz=Math.sin(a),x=r*dx,z=r*dz
+    const pack=snow(x,z)
+    if(pack<.045) continue
+    const y=height(x,z)
+    const hollow=(height(x-dz*75,z+dx*75)+height(x+dz*75,z-dx*75))*.5-y
+    const drop=y-height(x+dx*65,z+dz*65)
+    const rank=pack*1.65+clamp(hollow/60,-.45,.45)+clamp(drop/120,-.4,.3)-i*.052
+    if(rank>score) {best={x,y,z};score=rank}
+  }
+  return best
+}
+
+/** Trace two small feeders backwards from the confluence. Each step must
+ * be uphill, so reversing the route never sends water over a divide. */
+export function meltTributary(outlet:Point, side:number, crater:number, height:Bed, snow:Bed) {
+  const path=[outlet]
+  const radial=Math.atan2(-outlet.z,-outlet.x)
+  const phase=outlet.x*.021+outlet.z*.016+side*2
+  const step=clamp(Math.hypot(outlet.x,outlet.z)*.017,9,32)
+  for(let i=0;i<12+4*Math.sin(phase);i++) {
+    const p=path[path.length-1]
+    const slope=Math.atan2(height(p.x,p.z+step)-height(p.x,p.z-step),
+      height(p.x+step,p.z)-height(p.x-step,p.z))
+    const bend=Math.sin(phase+i*.71)*.29
+    const upstream=radial+side*(.68-i*.039)+bend+Math.sin(slope-radial)*.44
+    let next:Point|undefined,score=-Infinity
+    for(let j=-3;j<=3;j++) {
+      const a=upstream+j*.14
+      const x=p.x+step*Math.cos(a),z=p.z+step*Math.sin(a)
+      if(Math.hypot(x,z)<crater*1.77) continue
+      const y=height(x,z),pack=snow(x,z)
+      if(y<=p.y || pack<.025) continue
+      const rank=pack+Math.min(.75,(y-p.y)/step)*.55-Math.abs(j)*.042
+      if(rank>score) {score=rank;next={x,y,z}}
+    }
+    if(!next) break
+    path.push(next)
+  }
+  return path.reverse()
+}
+
+/** Compressed eruption clock. Use distance along the bed, not vertex count:
+ * a surge slows through ponded sections and spreads onto flatter fans. */
+export function laharProfile(points: readonly {x:number; y:number; z:number}[]) {
+  const arrival = new Float32Array(points.length)
+  const spread = new Float32Array(points.length)
+  let elapsed = 0
+  for (let i=0; i<points.length; i++) {
+    const a=points[Math.max(0,i-2)], b=points[Math.min(points.length-1,i+2)]
+    const grade=clamp((a.y-b.y)/Math.max(1,Math.hypot(b.x-a.x,b.z-a.z)),0,.6)
+    const speed=Math.sqrt(.025+grade)
+    spread[i]=clamp(.46/Math.sqrt(speed),.5,1.15)
+    if (i) {
+      const p=points[i-1], q=points[i]
+      elapsed+=Math.hypot(q.x-p.x,q.z-p.z,q.y-p.y)/speed
+    }
+    arrival[i]=elapsed
+  }
+  const duration=clamp(elapsed/3700,5,18)
+  for(let i=0;i<arrival.length;i++) arrival[i]*=duration/Math.max(elapsed,.001)
+  return {arrival,spread}
+}
+
 export function laharDimensions(lavaLength: number, lavaWidth: number, snow: number) {
   return {
     length: clamp(Math.max(12000, lavaLength * 2.2 + snow * 3000), 12000, 30000),

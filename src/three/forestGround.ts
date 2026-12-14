@@ -35,8 +35,7 @@ float fgRing(float radius) {
     pow((radius - ${ORBIT_RADIUS}.0) / ${WORLD_RADIUS - ORBIT_RADIUS}.0, 1.0 / 1.6);
 }
 vec4 fgTexel(float ring, float sector) {
-  return texture2D(tForestGround, vec2((mod(sector, fgSegments) + 0.5) / fgSegments,
-    (ring + 0.5) / (fgRings + 1.0)));
+  return texelFetch(tForestGround,ivec2(mod(sector,fgSegments),min(ring,fgRings)),0);
 }
 vec3 fgBarycentric(vec2 p, vec2 a, vec2 b, vec2 c) {
   float d = (b.y-c.y)*(a.x-c.x) + (c.x-b.x)*(a.y-c.y);

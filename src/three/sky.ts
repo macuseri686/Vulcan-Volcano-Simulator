@@ -218,7 +218,9 @@ export class SkyRig {
   }
 
   setEruptionDim(v: number) {
-    this.dim = clamp(v, 0, 1)
+    const dim = clamp(v, 0, 1)
+    if (dim === this.dim) return
+    this.dim = dim
     this.apply()
   }
 
@@ -238,12 +240,12 @@ export class SkyRig {
     const warm = solar.warmth
     const sunColor = new THREE.Color(0xffe9cf).lerp(new THREE.Color(0xff702e), warm * .94)
     this.sun.color.copy(sunColor)
-    this.sun.position.copy(this.sunDir).multiplyScalar(15000)
-    this.sun.target.position.set(0, 0, 0)
+    // Weather and eruption brightness must never reset the shadow focus.
+    this.sun.position.copy(this.sun.target.position).addScaledVector(this.sunDir,15000)
     const drySun = env.id==='rift' && this.weather==='clear'
     this.sun.intensity = daylight * (drySun ? 5.1 : 3.6) * solar.sunVisibility * (1 - this.dim * 0.62) * (1-storm*.95)
     this.scene.environmentIntensity = (.018 + daylight * .402) * (1 - this.dim * .4) * (1-storm*.55) * (1-warm*.65)
-    this.moon.position.copy(this.sunDir).multiplyScalar(-15000)
+    this.moon.position.copy(this.moon.target.position).addScaledVector(this.sunDir,-15000)
     this.moon.intensity = (1 - daylight) * .12
     this.moon.castShadow = elev < -5
     this.sun.castShadow = elev > .2
@@ -313,6 +315,9 @@ export class SkyRig {
     this.moonDisc.position.copy(camera.position).addScaledVector(this.sunDir, -65000)
   }
 
+  private readonly shadowRight=new THREE.Vector3()
+  private readonly shadowUp=new THREE.Vector3()
+
   /** Keep high-resolution sun shadows around a low-flying camera. */
   setShadowFocus(camera: THREE.Camera, groundY: number, wideTargetY: number) {
     const altitude = Math.max(0, camera.position.y - groundY)
@@ -324,19 +329,23 @@ export class SkyRig {
       shadowCamera.right = shadowCamera.top = extent
       shadowCamera.updateProjectionMatrix()
     }
-    // Snap the focus to shadow texels to reduce crawling during camera motion.
-    const texel = extent * 2 / this.sun.shadow.mapSize.x
-    const x = Math.round(camera.position.x * local / texel) * texel
-    const z = Math.round(camera.position.z * local / texel) * texel
+    // Snap in the light's image plane, not world XZ: changing altitude also
+    // moves both coordinates in an oblique shadow projection.
+    const texel = shadowCamera.right * 2 / this.sun.shadow.mapSize.x
     const y = wideTargetY * (1 - local) + groundY * local
-    this.sun.target.position.set(x, y, z)
+    const focus=this.sun.target.position.set(camera.position.x*local,y,camera.position.z*local)
+    const right=this.shadowRight.crossVectors(shadowCamera.up,this.sunDir).normalize()
+    const up=this.shadowUp.crossVectors(this.sunDir,right)
+    const u=focus.dot(right),v=focus.dot(up)
+    focus.addScaledVector(right,Math.round(u/texel)*texel-u)
+    focus.addScaledVector(up,Math.round(v/texel)*texel-v)
     this.sun.position.copy(this.sun.target.position).addScaledVector(this.sunDir, 15000)
     this.sun.shadow.normalBias = 6 - 5.6 * local
     // A fixed depth bias detached nearby tree shadows by over ten metres.
     this.sun.shadow.bias = -texel*.82/(shadowCamera.far-shadowCamera.near)
     const moonCamera = this.moon.shadow.camera as THREE.OrthographicCamera
-    moonCamera.left = moonCamera.bottom = -extent
-    moonCamera.right = moonCamera.top = extent
+    moonCamera.left = moonCamera.bottom = -shadowCamera.right
+    moonCamera.right = moonCamera.top = shadowCamera.right
     moonCamera.updateProjectionMatrix()
     this.moon.target.position.copy(this.sun.target.position)
     this.moon.position.copy(this.moon.target.position).addScaledVector(this.sunDir, -15000)

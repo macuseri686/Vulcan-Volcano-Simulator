@@ -124,6 +124,7 @@ export class Plume {
     this.uniforms.uSunColor.value.copy(sunColor)
     this.uniforms.uSunView.value.copy(sunView)
     const view = camera?.matrixWorldInverse.elements
+    if (!this.points.visible) return
     for (let i = 0; i < this.activeCount; i++) {
       const a = this.seeds[i * 4], b = this.seeds[i * 4 + 1]
       const c = this.seeds[i * 4 + 2], d = this.seeds[i * 4 + 3]
@@ -165,7 +166,9 @@ export class Plume {
         cap * height * (0.035 + (c - 0.5) * 0.08)
       const z = (vent?.z ?? 0)*ventWeight + Math.sin(angle) * radius +
         Math.cos(age * 11 - time * 0.13) * envelope * 0.20 + windDir.y * shear
-      this.centres.set([x, y, z], i * 3)
+      this.centres[i*3]=x
+      this.centres[i*3+1]=y
+      this.centres[i*3+2]=z
       this.ages[i] = age
       this.sizes[i] = Math.max(height, 1500) * 0.047 * (0.65 + d * 0.8) *
         (0.72 + age * 1.7) * (0.35 + smoothstep(0.01, 0.12, age) * 0.65)

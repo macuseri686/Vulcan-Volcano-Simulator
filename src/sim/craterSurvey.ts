@@ -22,6 +22,8 @@ export interface CraterSurvey {
 
 let survey: CraterSurvey | null = null
 
+export function currentCraterSurvey() { return survey }
+
 export function registerCraterSurvey(value: CraterSurvey | null) {
   survey = value
 }

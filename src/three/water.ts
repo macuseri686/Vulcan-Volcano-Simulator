@@ -12,6 +12,13 @@ import { Hydrothermal } from './hydrothermal'
 const MASK_N = 1024
 const MASK_EXTENT = 34000
 
+function shoreTexture(data:Float32Array) {
+  const mask=new THREE.DataTexture(data,MASK_N,MASK_N,THREE.RGBAFormat,THREE.FloatType)
+  mask.magFilter=mask.minFilter=THREE.LinearFilter
+  mask.needsUpdate=true
+  return mask
+}
+
 /** One coherent ocean surface, shared by swells, surf and tsunami shoaling. */
 export class Water {
   readonly gas=new Hydrothermal()
@@ -20,15 +27,12 @@ export class Water {
   waveStartRadius = 1100
   private uniforms: Record<string, THREE.IUniform>
   private mask: THREE.DataTexture
+  private nextMask?: THREE.DataTexture
   private readonly tsunami: Tsunami
   private readonly waveSurface: THREE.Mesh
 
   constructor(assets: AssetLibrary, private terrain: Terrain) {
-    this.mask = new THREE.DataTexture(new Float32Array(MASK_N * MASK_N * 4), MASK_N, MASK_N, THREE.RGBAFormat, THREE.FloatType)
-    this.mask.magFilter = this.mask.minFilter = THREE.LinearFilter
-    this.mask.wrapS = this.mask.wrapT = THREE.ClampToEdgeWrapping
-    this.mask.generateMipmaps = false
-    this.mask.needsUpdate = true
+    this.mask = shoreTexture(new Float32Array(MASK_N * MASK_N * 4))
     this.uniforms = {
       uTime: { value: 0 },
       uSunDir: { value: new THREE.Vector3(0,1,0) },
@@ -101,20 +105,37 @@ export class Water {
     this.uniforms.uClosedVent.value=closed ? 1 : 0
   }
 
-  buildMask(env: EnvironmentDef) {
+  stageMask(renderer:THREE.WebGLRenderer, field?:Float32Array) {
+    this.nextMask?.dispose()
+    this.nextMask=field ? shoreTexture(field) : undefined
+    if (this.nextMask) renderer.initTexture(this.nextMask)
+  }
+
+  buildMask(env: EnvironmentDef, prepared=Water.surveyMask(env,this.terrain)) {
+    if (this.nextMask && this.nextMask.image.data===prepared.field) {
+      this.mask.dispose()
+      this.mask=this.uniforms.tMask.value=this.nextMask
+      this.nextMask=undefined
+    } else {
+      ;(this.mask.image.data as Float32Array).set(prepared.field)
+      this.mask.needsUpdate = true
+    }
+    this.waveStartRadius=prepared.radius
+  }
+
+  static surveyMask(env: EnvironmentDef, terrain: Terrain) {
     const depth = new Float32Array(MASK_N * MASK_N)
     const step = MASK_EXTENT * 2 / (MASK_N - 1)
     let nearestWaterSquared = Infinity
     for (let y = 0; y < MASK_N; y++) for (let x = 0; x < MASK_N; x++) {
       const wx = -MASK_EXTENT + x * step, wz = -MASK_EXTENT + y * step
-      const height = this.terrain.renderedHeight(wx,wz)
+      const height = terrain.renderedHeight(wx,wz)
       depth[y * MASK_N + x] = env.seaLevel - height
       if (depth[y * MASK_N + x] > 2) nearestWaterSquared = Math.min(nearestWaterSquared,wx*wx+wz*wz)
     }
-    ;(this.mask.image.data as Float32Array).set(makeShoreField(depth,MASK_N,step))
-    this.mask.needsUpdate = true
-    this.waveStartRadius = Number.isFinite(nearestWaterSquared)
+    const radius = Number.isFinite(nearestWaterSquared)
       ? Math.max(1100,Math.sqrt(nearestWaterSquared)) : 1100
+    return {field:makeShoreField(depth,MASK_N,step),radius}
   }
 
   setWave(cx: number, cz: number, radius: number, strength: number) {
@@ -141,6 +162,7 @@ export class Water {
   }
 
   dispose() {
+    this.nextMask?.dispose()
     this.gas.dispose()
     this.mesh.geometry.dispose()
     ;(this.mesh.material as THREE.Material).dispose()

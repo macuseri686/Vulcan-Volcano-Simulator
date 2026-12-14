@@ -58,6 +58,22 @@ describe('bounded camera-local displaced ground', () => {
     expect(detail.update(.3, camera, true)).toBe(true)
     detail.dispose()
   })
+  it('publishes a complete ground patch even when flight spans multiple update slices', () => {
+    const {detail,camera}=fixture()
+    const position=detail.mesh.geometry.getAttribute('position')
+    expect(detail.update(.3,camera,true,0)).toBe(false)
+    expect(detail.mesh.visible).toBe(false)
+    expect(detail.update(.01,camera,true)).toBe(true)
+    const version=position.version
+    camera.position.x+=12
+    expect(detail.update(.3,camera,true,0)).toBe(false)
+    expect(detail.mesh.visible).toBe(true)
+    expect(position.version).toBe(version)
+    expect(detail.update(.01,camera,true)).toBe(true)
+    expect(position.version).toBeGreaterThan(version)
+    expect(position.getX(0)).toBe(camera.position.x)
+    detail.dispose()
+  })
   it('does not replace forest or snow with dark blocks', () => {
     const { detail, camera, terrain } = fixture()
     terrain.forestSurfaceAt = () => ({ vegetation: 0, snow: 1 })

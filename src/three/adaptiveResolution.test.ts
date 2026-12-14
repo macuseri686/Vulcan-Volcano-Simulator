@@ -6,6 +6,17 @@ function frames(controller: AdaptiveResolution, dt: number, count: number) {
 }
 
 describe('adaptive resolution', () => {
+  it('responds to recurring hitches but not an isolated long frame', () => {
+    const controller = new AdaptiveResolution()
+    controller.sample(.3)
+    frames(controller,1/60,103)
+    expect(controller.scale).toBe(1)
+    for (let i=0;i<6;i++) {
+      frames(controller,1/60,18)
+      controller.sample(.06)
+    }
+    expect(controller.scale).toBe(.9)
+  })
   it('reduces sustained slow frames and recovers slowly', () => {
     const controller = new AdaptiveResolution()
     frames(controller, 1 / 30, 61)

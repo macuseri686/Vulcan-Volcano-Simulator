@@ -19,6 +19,7 @@ export function* drapeGeometrySteps(
   source: THREE.BufferGeometry,
   triangles: (minX: number, minZ: number, maxX: number, maxZ: number) => Iterable<GroundTriangle>,
   clearance = 5,
+  normals = true,
 ): Generator<void, THREE.BufferGeometry> {
   const names = Object.keys(source.attributes)
   const sizes = names.map(name => source.getAttribute(name).itemSize)
@@ -27,6 +28,7 @@ export function* drapeGeometrySteps(
   const output = names.map(() => [] as number[])
   const index = source.index!
   const position = source.getAttribute('position')
+  let faces=0
   const vertex = (id: number) => names.flatMap((name, i) =>
     Array.from({ length: sizes[i] }, (_, axis) => source.getAttribute(name).getComponent(id, axis)))
   const cross = (a: THREE.Vector3, b: THREE.Vector3, x: number, z: number) =>
@@ -38,6 +40,7 @@ export function* drapeGeometrySteps(
     const original = ids.map(vertex)
     if (Math.abs((xs[1] - xs[0]) * (zs[2] - zs[0]) - (zs[1] - zs[0]) * (xs[2] - xs[0])) < 1e-8) continue
     for (const ground of triangles(Math.min(...xs), Math.min(...zs), Math.max(...xs), Math.max(...zs))) {
+      if (++faces%128===0) yield
       const [a, b, c] = ground
       const area = cross(a, b, c.x, c.z)
       if (Math.abs(area) < 1e-8) continue
@@ -65,17 +68,20 @@ export function* drapeGeometrySteps(
           const wa = cross(b, c, v[0], v[2]) / area
           const wb = cross(c, a, v[0], v[2]) / area
           const groundY = wa * a.y + wb * b.y + (1 - wa - wb) * c.y
-          const copy = [...v]
-          copy[1] = Math.max(floorIndex < 0 ? -Infinity : copy[offsets[floorIndex]], groundY + clearance)
-          names.forEach((_, attribute) => {
-            output[attribute].push(...copy.slice(offsets[attribute], offsets[attribute] + sizes[attribute]))
-          })
+          const y = Math.max(floorIndex < 0 ? -Infinity : v[offsets[floorIndex]], groundY + clearance)
+          for(let attr=0;attr<names.length;attr++) for(let j=0;j<sizes[attr];j++){
+            const axis=offsets[attr]+j
+            output[attr].push(axis===1 ? y : v[axis])
+          }
         }
       }
     }
   }
   const geometry = new THREE.BufferGeometry()
-  names.forEach((name, i) => geometry.setAttribute(name, new THREE.Float32BufferAttribute(output[i], sizes[i])))
-  geometry.computeVertexNormals()
+  for(const [i,name] of names.entries()) {
+    geometry.setAttribute(name, new THREE.Float32BufferAttribute(output[i], sizes[i]))
+    yield
+  }
+  if (normals) geometry.computeVertexNormals()
   return geometry
 }

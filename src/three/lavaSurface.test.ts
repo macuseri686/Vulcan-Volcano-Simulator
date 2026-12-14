@@ -1,7 +1,26 @@
 import { describe, expect, it } from 'vitest'
-import { clipLakeToBed, lakeSurfaceGeometry } from './lavaSurface'
+import { clipLakeToBed, clipLakeToBedSteps, lakeSurfaceGeometry } from './lavaSurface'
 
 describe('lava lake surface', () => {
+  it('rolls overflow onto an open apron while keeping the interior level', () => {
+    const source=lakeSurfaceGeometry(new Float32Array(32).fill(100),12)
+    const steps=clipLakeToBedSteps(source,()=>-15,0,30)
+    let result=steps.next()
+    while(!result.done) result=steps.next()
+    const pos=result.value.getAttribute('position')
+    let rim=0
+    for(let i=0;i<pos.count;i++){
+      const r=Math.hypot(pos.getX(i),pos.getZ(i))
+      if(r<70) expect(pos.getY(i)).toBe(0)
+      if(r>99.99){
+        expect(pos.getY(i)).toBeCloseTo(-14)
+        rim++
+      }
+    }
+    expect(rim).toBeGreaterThan(0)
+    result.value.dispose()
+    source.dispose()
+  })
   it('clips exposed central islands without collapsing the outer lake to the island radius', () => {
     const source = lakeSurfaceGeometry(new Float32Array(64).fill(100))
     const lake = clipLakeToBed(source, (x, z) => 35 - Math.hypot(x, z), 0)

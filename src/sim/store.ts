@@ -77,6 +77,8 @@ const initialEnv = ENV_BY_ID.mountain
 
 export const state = reactive({
   booted: false,
+  survey: '' as '' | 'terrain' | 'water' | 'forest',
+  surveyFailed: false,
   typeId: 'strato' as VolcanoKind,
   envId: 'mountain',
   params: initialParams as Params,
@@ -118,6 +120,17 @@ function recompute() {
   state.derived = computeDerived(typeNow(), state.params, envNow())
 }
 
+function siteSnapshot() {
+  const {typeId,envId,phase,hour,weather,fogColor,fogDensity,params}=state
+  return {typeId,envId,phase,hour,weather,fogColor,fogDensity,params:{...params}}
+}
+
+let previousSite: ReturnType<typeof siteSnapshot> | undefined
+function rememberSite() {
+  if (!state.survey && state.booted && bridge) previousSite=siteSnapshot()
+  state.surveyFailed=false
+}
+
 function siteAtmosphere(env: EnvironmentDef) {
   state.weather = env.weather ?? 'clear'
   state.fogDensity = 1
@@ -135,11 +148,11 @@ export const actions = {
 
   selectType(kind: VolcanoKind) {
     if (kind === state.typeId && state.phase !== 'idle') return
+    rememberSite()
     state.typeId = kind
     state.params = typeDefaults(kind)
     state.phase = 'idle'
     state.report = null
-    recompute()
     const t = typeNow()
     // Each specimen is normally surveyed on its characteristic ground — a
     // shield on the ocean, a fissure swarm in a rift, a maar on a plateau.
@@ -150,10 +163,10 @@ export const actions = {
     if (moved) {
       state.envId = site.id
       state.hour = site.hour
-      recompute()
-      bridge?.setHour(site.hour)
     }
+    recompute()
     bridge?.setScene(kind, ENV_BY_ID[state.envId], state.params)
+    if (moved) bridge?.setHour(site.hour)
     if (moved) siteAtmosphere(site)
     else bridge?.setAtmosphere(state.weather, state.fogDensity, state.fogColor)
     pushLog(`Specimen ${t.numeral} loaded — ${t.name}.`, 'ok')
@@ -164,16 +177,27 @@ export const actions = {
   selectEnv(id: string) {
     const env = ENV_BY_ID[id]
     if (!env) return
+    if (state.survey && id===state.envId) return
+    rememberSite()
     state.envId = id
     state.hour = env.hour
     state.phase = 'idle'
     state.report = null
     recompute()
-    bridge?.setHour(env.hour)
     bridge?.setScene(state.typeId, env, state.params)
+    bridge?.setHour(env.hour)
     siteAtmosphere(env)
     pushLog(`Site survey changed to ${env.name}.`, 'ok')
     pushLog(env.note, 'normal')
+  },
+
+  surveyError() {
+    if (previousSite) Object.assign(state,previousSite)
+    previousSite=undefined
+    state.survey=''
+    state.surveyFailed=true
+    recompute()
+    pushLog('Site could not be prepared. Previous view restored.', 'warn')
   },
 
   setParam(key: ParamKey, value: number) {
@@ -183,6 +207,8 @@ export const actions = {
   },
 
   form() {
+    if (state.survey) return
+    state.surveyFailed=false
     if (state.phase === 'forming' || state.phase === 'erupting') return
     state.phase = 'forming'
     state.report = null
@@ -202,6 +228,7 @@ export const actions = {
   },
 
   reset() {
+    if (state.survey) return
     state.phase = 'idle'
     state.report = null
     state.telemetry = { pressure: 0, temperature: 20, plume: 0, tremor: 0, tilt: 0, progress: 0, fps: state.telemetry.fps }
