@@ -81,6 +81,7 @@ export class Terrain {
   get regionalCoast(){return this.geography}
   private fractures?:THREE.Texture
   private iceHistory?:THREE.Texture
+  private missoula?:THREE.Texture
   private regionalDeposit={value:0}
   private riftClock={value:-1}
   private regionalSite={value:0}
@@ -240,6 +241,7 @@ export class Terrain {
     this.geography=assets.geography
     this.fractures=assets.fractures
     this.iceHistory=assets.iceHistory
+    this.missoula=assets.missoula
     // Keep the aerial detail texture available for the offline fallback.
     // The terrain surface uses the cooled-basalt photogrammetry set, sampled
     // triplanar at multiple world scales rather than stretched over walls.
@@ -272,6 +274,7 @@ export class Terrain {
       shader.uniforms.uCoverTexel = { value: new THREE.Vector2(1 / this.coverMask.image.width, 1 / this.coverMask.image.height) }
       shader.uniforms.uColumbia=this.regionalSite
       shader.uniforms.tIceHistory={value:this.iceHistory}
+      shader.uniforms.tMissoula={value:this.missoula}
       shader.uniforms.tLavaFootprint = { value: this.env?.id==='columbia' ? this.floodMap : this.lavaFootprint.texture }
       shader.uniforms.uLavaFootprintSpan = { value: this.lavaFootprint.half * 2 }
       shader.uniforms.tLavaHeatMap = { value: this.env?.id==='columbia' ? this.fractures : this.lavaHeatMap.texture }
@@ -307,7 +310,8 @@ export class Terrain {
           `#include <common>
           ${TERRAIN_LIGHT_GLSL}
           ${COLUMBIA_CLOCK}
-          uniform sampler2D tIceHistory;
+          uniform sampler2D tIceHistory,tMissoula;
+          varying vec4 vOutburst;
           varying float vSheet;
           uniform sampler2D tCoverMask;
           uniform sampler2D tLavaFootprint;
@@ -348,6 +352,7 @@ export class Terrain {
           `#include <begin_vertex>
           ${COLUMBIA_RELIEF}
           vSheet=regionalIce;
+          vOutburst=outburst;
           vEdificeHeight = abs(position.y-aBaseHeight);
           vSiteLight = terrainLight(position);
           vVentDepth = aVentDepth;
@@ -377,6 +382,7 @@ export class Terrain {
           varying float vForest;
           varying vec2 vIce;
           varying float vSheet;
+          varying vec4 vOutburst;
           varying vec2 vCoast;
           varying float vSlope;
           varying float vElev;
@@ -1008,6 +1014,7 @@ export class Terrain {
       Object.assign(shader.uniforms,{
         uColumbia:this.regionalSite, uRegionalDeposit:this.regionalDeposit,
         tIceHistory:{value:this.iceHistory},
+        tMissoula:{value:this.missoula},
         uFormation:this.formationClock, uRiftTime:this.riftClock,
         tCoverMask:{get value(){return terrain.regionalSite.value ? terrain.geography : null}},
         tLavaFootprint:{get value(){return terrain.regionalSite.value ? terrain.floodMap : null}},
@@ -1016,7 +1023,7 @@ export class Terrain {
       shader.vertexShader = shader.vertexShader
         .replace('#include <common>', `#include <common>
           ${COLUMBIA_CLOCK}
-          uniform sampler2D tCoverMask,tLavaFootprint,tIceHistory;
+          uniform sampler2D tCoverMask,tLavaFootprint,tIceHistory,tMissoula;
           uniform float uFormation;
           attribute vec2 aCoast;
           varying vec4 vCoastDepth;`)
@@ -2227,7 +2234,7 @@ export class Terrain {
       this.floodMap?.userData.pixels && this.geography?.userData.pixels
     const value = (i: number) => regional
       ? regionalHeight(this.xs[i],this.positions[i*3+1],this.zs[i],this.progress,this.floodMap!,this.geography!,
-          this.fractures,this.riftClock.value,this.regionalDeposit.value>0,this.iceHistory)
+          this.fractures,this.riftClock.value,this.regionalDeposit.value>0,this.iceHistory,this.missoula)
       : component === 3 && this.lavaRock?.[i] ? 0 : values[i * stride + channel]
     if (radius < 0.001) return value(0)
     const ring = Math.max(1, Math.min(RINGS, Math.ceil(terrainRingIndex(radius))))

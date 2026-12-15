@@ -4,6 +4,31 @@ import { columbiaVents, regionalHeight } from './columbia'
 import { RiftMelt } from './riftMelt'
 import { regionalFractures } from '../sim/columbiaFractures'
 
+it('drains the ice-dammed lake before downstream flooding and leaves scoured ground',()=>{
+  const flow=new Texture(),geo=new Texture(),route=new Texture()
+  flow.userData.pixels=new Uint8ClampedArray(1024*1024*4).fill(255)
+  geo.userData.pixels=new Uint8ClampedArray(1024*1024*4)
+  const pixels=route.userData.pixels=new Uint8ClampedArray(1024*1024*4)
+  const height=(t:number)=>regionalHeight(0,400,0,(2+t)/3,flow,geo,undefined,-1,false,undefined,route)
+  for(let i=0;i<pixels.length;i+=4){
+    geo.userData.pixels[i+1]=255
+    pixels[i+2]=255
+  }
+  expect(height(.51)).toBeGreaterThan(height(.554))
+  expect(height(.634)).toBeGreaterThan(height(.554))
+  for(let i=0;i<pixels.length;i+=4)pixels.set([128,255,0,192],i)
+  expect(height(.55)).toBeCloseTo(height(.49))
+  expect(height(.60)).toBeGreaterThan(height(.55))
+  const shallow=height(1)
+  expect(shallow).toBeLessThan(height(.49))
+  for(let i=3;i<pixels.length;i+=4)pixels[i]=255
+  expect(height(.49)).toBe(400)
+  expect(height(1)).toBeLessThan(shallow-100)
+  expect(height(1)).toBeGreaterThan(0)
+  for(let i=3;i<pixels.length;i+=4)pixels[i]=128
+  expect(height(1)).toBe(400)
+})
+
 it('exposes a submerged Sound after retreat while leaving nearby uplands above sea level',()=>{
   const flow=new Texture(),geo=new Texture()
   flow.userData.pixels=new Uint8ClampedArray(1024*1024*4).fill(255)

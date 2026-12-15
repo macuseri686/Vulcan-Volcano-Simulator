@@ -50,13 +50,22 @@ and later minor eruptions.
   [Natural Earth rivers](https://www.naturalearthdata.com/downloads/10m-physical-vectors/10m-rivers-lake-centerlines/)
   guide incision; the estuary is interpolated. The geography texture stores
   border distance, channel distance, modern elevation and the softened
-  contact between weathered plateau and surrounding terrain. Spillway distances
-  are offset so they drain after the floods.
+  contact between weathered plateau and surrounding terrain.
 - [Ice Age Floods National Geologic Trail](https://www.nps.gov/iafl/index.htm):
-  three traveling surges summarize repeated Missoula floods, long after
-  the river began cutting the gorge. Grand Coulee, Moses Coulee and
-  Cheney–Palouse routes are schematic. Sediment depths, ice margins and
-  glacier coverage are illustrative, not glacier inventory polygons.
+  a tongue of ice blocked the Clark Fork, impounding river and meltwater.
+  Three fill-and-release cycles summarize many ice-dam failures. The
+  `columbia-missoula.png` channels store travel time along connected
+  spillways, relative inundation and the upstream lake mask. Alpha encodes
+  sediment stripping and deeper bedrock incision. Flooding alone leaves
+  some loess in place, especially in the Pasco Basin. The strongest scour
+  re-exposes the cooled basalt material. Grand Coulee, Moses Coulee and
+  the Palouse canyon have exaggerated cross sections, with steps at Dry
+  Falls and Palouse Falls. Wallula Gap and the Columbia River Gorge narrow
+  along the pre-existing river, which predates the floods. Modern relief
+  constrains the schematic lake and flood widths. The animation exaggerates
+  the interval between breach and downstream arrival; it does not simulate
+  hydraulic pressures or reconstruct individual discharges. Grand Coulee,
+  Moses Coulee and Cheney–Palouse routes are schematic.
 - [Washington Geological Survey](https://wa100.dnr.wa.gov/puget-lowland/how-did-the-puget-lowland-form)
   and [USGS Open-File Report 81-370](https://pubs.usgs.gov/of/1981/0370/report.pdf):
   ice and subglacial water excavate the Puget Lowland. The Juan de Fuca lobe

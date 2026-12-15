@@ -32,10 +32,18 @@ export function columbiaVents(out:RegionalVent[],p:number,repeat:boolean,height:
   return 1-smoothstep(.055,.125,age)
 }
 
+// A slow refill followed by rapid drainage. The crest travels for longer
+// than the breach stays open, so the next lake forms behind the flood.
+function lakeCycle(t:number,start:number,release:number){
+  return smoothstep(start,release,t)*(1-smoothstep(release,release+.044,t))
+}
+function crest(age:number){
+  return smoothstep(0,.014,age)*(1-smoothstep(.023,.092,age))
+}
 /** Sample only the three vertices under the camera or jet. Keep the CPU
  * collision surface in step with COLUMBIA_RELIEF without streaming a mesh. */
 export function regionalHeight(x:number,y:number,z:number,progress:number,flow:Texture,geo:Texture,
-  cracks?:Texture,eruption=-1,cooled=false,history?:Texture){
+  cracks?:Texture,eruption=-1,cooled=false,history?:Texture,missoula?:Texture){
   const edge=Math.max(Math.abs(x),Math.abs(z))
   const fx=x/scale+511.5,fz=z/scale+511.5
   function sample(tex:Texture,c:number,u=fx,v=fz,width=1024){
@@ -45,12 +53,13 @@ export function regionalHeight(x:number,y:number,z:number,progress:number,flow:T
     return ((1-b)*((1-a)*data[n]+a*data[n+4])+b*((1-a)*data[m]+a*data[m+4]))/255
   }
   const p=Math.min(1,progress*1.5),t=Math.max(0,progress*3-2)
+  let breach=0
   function withIce(ground:number){
     if(!history?.userData.pixels || t<.2 || t>=1 || z>=-30 || edge>=34950)return ground
     const channel=(c:number)=>sample(history!,c,fx+128,fz+128,1280)
     const arrival=channel(0),retreat=channel(1),surface=channel(2)*1800
     const ice=smoothstep(arrival-.02,arrival+.04,t)*(1-smoothstep(retreat-.03,retreat+.04,t))
-    return ground+ice*smoothstep(0,60,surface)*(1-smoothstep(32100,34950,edge))*Math.max(0,surface-ground)
+    return ground+ice*(1-breach)*smoothstep(0,60,surface)*(1-smoothstep(32100,34950,edge))*Math.max(0,surface-ground)
   }
   if(edge>=26900 || y<=0)return withIce(y)
   function sheet(c:number,start:number,duration:number){
@@ -63,14 +72,32 @@ export function regionalHeight(x:number,y:number,z:number,progress:number,flow:T
     const salish=inSalishSea(x,z)
     const g=salish ? 1 : sample(geo,1)
     const erosion=smoothstep(.16,.54,t)*(1-smoothstep(.03,.58,g))
-    const wave=(t-.55-.084*clamp((10300-x+z*.38)/26000,0,1))/.116
-    const wash=smoothstep(0,.48,wave)*(1-smoothstep(.24,.66,g))
+    const route=t>.37 && missoula?.userData.pixels ? missoula : undefined
+    const capacity=route ? sample(route,1) : 0
+    const pool=route ? sample(route,2) : 0
+    const travel=route && capacity ? sample(route,0) : 0
+    const time=t-.14*travel
+    const cycles=.53*smoothstep(.51,.57,time)+.29*smoothstep(.634,.694,time)+.18*smoothstep(.755,.815,time)
+    const profile=route && capacity ? sample(route,3)*255 : 0
+    const canyon=clamp((profile-192)/63,0,1)*cycles
+    const wash=Math.max(canyon,smoothstep(.35,.96,capacity)*cycles*clamp((profile-128)/64,0,1))
     const weathered=clamp((sample(geo,3)*255-128)/127,0,1)
     const sediment=smoothstep(0,.23,t)
     delta+=(41*(weathered-main)+42*weathered*(1-wash))*sediment+smoothstep(.09,.45,t)*Math.max(0,sample(geo,2)*1780-y)
     delta=delta*(1-erosion*.89)-Math.min(y*.52,110)*erosion
     const grade=smoothstep(.2,.52,t)*(1-smoothstep(.095,.24,g))
     delta+=(Math.max(2,38+x*.0027)-y-delta)*grade
+    if(capacity || pool){
+      const pulse=crest(time-.51)+.79*crest(time-.634)+.62*crest(time-.755)
+      const fill=lakeCycle(t,.37,.51)+.88*lakeCycle(t,.554,.634)+.78*lakeCycle(t,.678,.755)
+      const lake=pool*smoothstep(0,.28,fill)
+      const flood=capacity*pulse
+      const floor=Math.max(12,40+x*.0027-z*.014)
+      const available=Math.max(0,y+delta-floor)
+      delta-=(1-grade)*Math.min(available,18*wash+Math.min(185,available)*smoothstep(.05,.82,canyon))
+      delta+=lake*Math.max(0,395+315*fill-y-delta)+flood*76
+      breach=smoothstep(.06,.61,flood)*(1-smoothstep(.07,.14,travel))
+    }
     if(salish){
       const depth=1-sample(geo,1)
       const weight=smoothstep(0,.2,depth)
@@ -122,9 +149,6 @@ export const COLUMBIA_CLOCK = /* glsl */`
   float weatheredContact(float a){return clamp((a*255.-128.)/127.,0.,1.);}
   float mapWeight(vec2 p){return 1.-smoothstep(23700.,26900.,max(abs(p.x),abs(p.y)));}
   float glaciation(float t){return smoothstep(.31,.55,t)*(1.-smoothstep(.79,.96,t));}
-  float scourTime(float t,vec2 p){
-    return (t-.55-.084*clamp((10300.-p.x+p.y*.38)/26000.,0.,1.))/.116;
-  }
   vec3 floodAges(vec3 field,float progress){
     vec3 travel=field*(255./235.);
     vec3 age=progress-vec3(.032,.234,.727)-travel*vec3(.139,.444,.193);
@@ -134,6 +158,7 @@ export const COLUMBIA_CLOCK = /* glsl */`
 
 export const COLUMBIA_RELIEF = /* glsl */`
   float regionalIce=0.;
+  vec4 outburst=vec4(0.);
   if(uColumbia>.5){
     vec2 uv=position.xz/56000.+.5;
     vec3 field=texture2D(tLavaFootprint,uv).rgb;
@@ -145,7 +170,24 @@ export const COLUMBIA_RELIEF = /* glsl */`
     float bed=dot(sheets,vec3(9.,41.,12.));
     float channel=1.-smoothstep(.03,.58,geo.g);
     float erosion=smoothstep(.16,.54,t)*channel;
-    float wash=smoothstep(.0,.48,scourTime(t,position.xz))*(1.-smoothstep(.24,.66,geo.g));
+    // RGBA: travel time, capacity, upstream lake and canyon cross section.
+    float wash=0.,lake=0.,flood=0.,fill=0.,canyon=0.;
+    if(t>.37 && position.z<5800. && position.z> -11500.){
+      vec4 route=texture2D(tMissoula,uv);
+      vec3 releases=vec3(.51,.634,.755);
+      vec3 age=vec3(t-.14*route.r)-releases;
+      vec3 surge=smoothstep(vec3(0.),vec3(.014),age)*(1.-smoothstep(vec3(.023),vec3(.092),age));
+      vec3 storage=smoothstep(vec3(.37,.554,.678),releases,vec3(t))*
+        (1.-smoothstep(releases,releases+.044,vec3(t)));
+      fill=dot(storage,vec3(1.,.88,.78));
+      lake=route.b*smoothstep(0.,.28,fill);
+      flood=route.g*dot(surge,vec3(1.,.79,.62));
+      float cycles=dot(smoothstep(vec3(0.),vec3(.06),age),vec3(.53,.29,.18));
+      float profile=route.a*255.;
+      canyon=clamp((profile-192.)/63.,0.,1.)*cycles*step(.001,route.g);
+      wash=max(canyon,smoothstep(.35,.96,route.g)*cycles*clamp((profile-128.)/64.,0.,1.));
+      outburst=vec4(route.r,flood,0.,wash);
+    }
     float weathered=weatheredContact(geo.a);
     float silt=(41.*(weathered-sheets.g)+42.*weathered*(1.-wash))*smoothstep(0.,.23,t);
     float rise=smoothstep(.09,.45,t)*max(0.,geo.b*1780.-position.y);
@@ -154,6 +196,13 @@ export const COLUMBIA_RELIEF = /* glsl */`
     // through the banks rather than painting river water up steep cliffs.
     float grade=smoothstep(.2,.52,t)*(1.-smoothstep(.095,.24,geo.g));
     delta=mix(delta,max(2.,38.+position.x*.0027)-position.y,grade);
+    // Broad sheet floods strip loess. Only confined reaches cut far
+    // into the underlying flows. Taper into the established river grade.
+    float bedLimit=max(12.,40.+position.x*.0027-position.z*.014);
+    float available=max(0.,position.y+delta-bedLimit);
+    delta-=(1.-grade)*min(available,18.*wash+min(185.,available)*smoothstep(.05,.82,canyon));
+    outburst.z=lake*smoothstep(-8.,65.,395.+315.*fill-position.y-delta);
+    delta+=lake*max(0.,395.+315.*fill-position.y-delta)+flood*76.;
     float basin=smoothstep(0.,.2,inlet)*step(.001,position.y);
     if(basin>0.){
       float scour=smoothstep(.48,.70,t)*smoothstep(.015,.46,inlet);
@@ -170,6 +219,7 @@ export const COLUMBIA_RELIEF = /* glsl */`
       float edge=max(abs(position.x),abs(position.z));
       float ice=smoothstep(history.r-.02,history.r+.04,t)*(1.-smoothstep(history.g-.03,history.g+.04,t));
       regionalIce=ice*smoothstep(0.,60.,surface)*(1.-smoothstep(32100.,34950.,edge));
+      regionalIce*=1.-smoothstep(.06,.61,flood)*(1.-smoothstep(.07,.14,outburst.x));
       transformed.y+=regionalIce*max(0.,surface-transformed.y);
     }
   }
@@ -218,10 +268,15 @@ export const COLUMBIA_SURFACE = /* glsl */`
       float g=max(0.,geography.g+(tongues-.5)*.115+(macro3-.5)*.045);
       float silt=smoothstep(.0,.24,t+.075*(tongues-.5))*basalt;
       float cut=smoothstep(.16,.54,t)*(1.-smoothstep(.05,.56,g));
-      float wave=scourTime(t,ground);
-      float floodway=1.-smoothstep(.23,.69,g+.14*(tongues-.5));
-      float wash=smoothstep(0.,.47,wave)*floodway;
+      float wash=smoothstep(.08,.95,vOutburst.w+(.5-tongues)*.27);
       float wall=max(cut,wash)*inside;
+      // Reveal the cooled flow material beneath stripped loess, including
+      // its original plate texture. Keep soil pockets along the margins.
+      float stripping=max(vOutburst.w,cut);
+      float stripped=smoothstep(.31,.94,stripping+(.55*(macro3-.5)+.48*(tongues-.5))*
+        (1.-smoothstep(.78,1.,stripping)));
+      float exposure=stripped*inside*basalt*lavaStone;
+      silt*=1.-exposure;
       float beds=landNoise(vec2(vElev*.042+tongues*1.72,macro3*2.1+ground.x*.00047));
       vec3 layers=mix(rockCol*.63,rockPhoto*4.8+vec3(.066,.052,.035),beds);
       layers*=.5+.37*lumRock+.5*macro2;
@@ -231,6 +286,11 @@ export const COLUMBIA_SURFACE = /* glsl */`
       col=mix(col,loess,silt*.94);
       col=mix(col,layers,wall*mix(.46,1.,basalt)*(.51+.48*smoothstep(.28,.66,beds+stone*.35)));
       col=mix(col,ranges,stone*smoothstep(.12,.44,t)*(1.-wall));
+      vec3 face=cross(dFdx(vTerrainPos),dFdy(vTerrainPos));
+      float cliff=1.-smoothstep(.66,.99,abs(face.y)/max(length(face),.0001));
+      vec3 outcrop=mix(cooled,lavaCol*.86,.29+.28*cliff);
+      outcrop*=mix(.73+.44*grain,.41+1.08*beds,cliff);
+      col=mix(col,outcrop,exposure);
       float cold=glaciation(t);
       float sheet=smoothstep(.04,.67,vSheet+(tongues-.5)*.13);
       // Wetter western ranges support ice below the interior snowline.
@@ -240,13 +300,22 @@ export const COLUMBIA_SURFACE = /* glsl */`
       float ice=max(sheet,alpine*smoothstep(.25,.46,t)*inside);
       vec3 glacier=mix(vec3(.22,.45,.59),vec3(.91,.96,1.),clamp(tongues+.3*grain,0.,1.));
       col=mix(col,glacier*(.83+.22*lumSnow),ice);
-      float surge=smoothstep(0.,.15,fract(wave))*(1.-smoothstep(.35,.88,fract(wave)));
-      surge*=step(0.,wave)*(1.-step(3.,wave))*floodway*basalt;
+      float surge=smoothstep(.075,.48,vOutburst.y*(.72+.56*tongues))*(1.-ice);
+      float lake=smoothstep(.03,.46,vOutburst.z)*(1.-ice);
       float stream=(1.-smoothstep(.052,.17,g))*smoothstep(.2,.52,t)*(1.-ice);
-      vec3 water=mix(vec3(.014,.078,.105),vec3(.16,.26,.245),surge);
-      water*=.67+.37*shrubs+.44*landNoise(ground*.016+uShoreTime*.06);
-      water+=vec3(.34,.39,.4)*surge*smoothstep(.55,.76,landNoise(ground*.006+uShoreTime*.47));
-      col=mix(col,water,inside*max(stream,surge));
+      vec3 water=mix(vec3(.014,.078,.105),vec3(.035,.245,.32),lake);
+      water*=.76+.43*landNoise(ground*.016+uShoreTime*.06);
+      if(surge>0.){
+        // Advect ripples along local travel-time contours, including
+        // around bends and down separate spillways.
+        float phase=(.14*vOutburst.x-t)*165.;
+        float eddy=landNoise(ground*.002+vec2(phase*.21,tongues));
+        float white=landNoise(vec2(phase+eddy*2.,tongues*4.+macro3));
+        vec3 siltWater=mix(vec3(.018,.102,.135),vec3(.24,.213,.144),eddy*.84);
+        float foam=smoothstep(.72,.94,white+.09*(1.-vOutburst.y));
+        water=mix(water,siltWater+foam*vec3(.28,.315,.30),surge);
+      }
+      col=mix(col,water,inside*max(stream,max(lake,surge)));
     }
     // The optional eruption is younger than the loess and the glacial
     // channels. Keep its solid substrate even when radiant heat reaches zero.
@@ -274,7 +343,8 @@ export const COLUMBIA_SURFACE = /* glsl */`
     totalEmissiveRadiance+=vec3(2.7,.42,.009)*fire*(.15+macro3)*(.12+pulse*1.4);
     // Modern boundaries are a cartographic overlay, not Miocene features.
     float width=clamp(length(fwidth(ground))*.031,.87,2.3);
-    float riverside=smoothstep(.18,.52,t)*(1.-smoothstep(.16,.39,geography.g));
+    float riverside=max(smoothstep(.18,.52,t)*(1.-smoothstep(.16,.39,geography.g)),
+      smoothstep(.04,.35,max(vOutburst.y,vOutburst.z)));
     width*=1.-.38*riverside;
     float dist=geography.r*8.23;
     float ink=inside*smoothstep(4200.,16500.,groundDistance)*(1.-.74*riverside)*(1.-advancing);

@@ -94,8 +94,10 @@ const columbiaStages=[
   {start:2/3,label:'Sediment blankets the basalt',explanation:'Rivers deposit sand and gravel. Fine windblown silt accumulates as loess across much of the plateau, burying older flows.'},
   {start:.72,label:'Uplift · Columbia cuts its gorge',explanation:'As the Cascades rise, the Columbia cuts down through rock over millions of years. Erosion reveals stacked basalt flows.'},
   {start:.77,label:'Ice Age · Glaciers advance',explanation:'Mountain glaciers expand. Lobes of the Cordilleran ice sheet push south into the Puget Lowland and the Okanogan Valley.'},
-  {start:.811,label:'Puget lobe · Carving the Sound',explanation:'Ice advances between the Olympics and Cascades. Repeated glaciations and meltwater beneath the ice deepen troughs in the soft sediment of the Puget Lowland.'},
-  {start:.85,label:'Missoula floods · Scablands',explanation:'Repeated failures of the ice dam holding glacial Lake Missoula send floods across eastern Washington. Water strips soil, scours basalt and widens the existing gorge.'},
+  {start:.791,label:'Puget lobe · Carving the Sound',explanation:'Ice advances between the Olympics and Cascades. Repeated glaciations and meltwater beneath the ice deepen troughs in the soft sediment of the Puget Lowland.'},
+  {start:.815,label:'Ice dam · Lake Missoula fills',explanation:'A tongue of the Cordilleran ice sheet blocks the Clark Fork River in northern Idaho. River water and glacial meltwater back up into western Montana.'},
+  {start:.837,label:'Ice dam fails · Missoula floods',explanation:'Water escapes through the ice dam and races west past Spokane. The dam reforms, the lake refills and the cycle repeats.'},
+  {start:.863,label:'Scablands · Floods scour basalt',explanation:'Floods split across eastern Washington, stripping soil and carving coulees. Water backs up at Wallula Gap before draining through the Columbia Gorge to the Pacific.'},
   {start:.915,label:'Ice retreats · Glacial lakes',explanation:'The Juan de Fuca lobe retreats first. As the Puget lobe pulls north, lakes Russell and Bretz successively occupy the newly exposed basins.'},
   {start:.963,label:'Puget Sound · Pacific returns',explanation:'Admiralty Inlet opens and seawater enters the glacial troughs through the Strait of Juan de Fuca. To the east, the receding floods leave basalt channels and cliffs exposed.'},
 ])

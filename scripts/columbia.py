@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import cv2
 import numpy as np
 from PIL import Image
-from scipy.ndimage import gaussian_filter as blur, map_coordinates, binary_fill_holes
+from scipy.ndimage import gaussian_filter as blur, map_coordinates, binary_fill_holes, distance_transform_edt
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
@@ -266,22 +266,112 @@ cv2.polylines(river,[project([(-123.206,46.167),(-123.55,46.25),(-123.8,46.24),(
 # Approximate Channeled Scabland spillways: Grand Coulee, Moses Coulee,
 # Cheney–Palouse and the basin outlets through Wallula Gap.
 spill=np.zeros_like(border)
-for line in [
-    [(-118.99,47.96),(-119.31,47.61),(-119.4,47.35),(-119.76,47.08),(-119.96,46.83)],
-    [(-119.62,47.94),(-119.68,47.65),(-119.94,47.46),(-120.09,47.31)],
-    [(-117.03,47.69),(-117.58,47.49),(-117.92,47.28),(-118.32,46.89),(-118.22,46.59)],
-    [(-117.58,47.49),(-118.49,47.36),(-119.05,47.08),(-119.32,46.83),(-119.02,46.25)]]:
+grand=[(-118.99,47.96),(-119.10,47.89),(-119.20,47.82),(-119.29,47.66),
+       (-119.35,47.61),(-119.39,47.55),(-119.44,47.49),(-119.50,47.40),(-119.49,47.39)]
+moses=[(-119.62,47.94),(-119.66,47.76),(-119.76,47.63),(-119.80,47.55),
+       (-119.94,47.46),(-119.99,47.39),(-120.09,47.31)]
+palouse=[(-118.28,46.96),(-118.31,46.86),(-118.28,46.75),(-118.23,46.66),
+         (-118.223,46.663),(-118.20,46.62),(-118.22,46.59)]
+branches=[
+    grand+[(-119.54,47.23),(-119.76,47.08),(-119.96,46.83)],
+    moses,
+    [(-117.03,47.69),(-117.43,47.66),(-117.58,47.49),(-117.82,47.38),
+     (-117.92,47.28),(-118.04,47.11)]+palouse,
+    [(-117.58,47.49),(-118.02,47.5),(-118.32,47.38),(-118.49,47.36),
+     (-118.66,47.17),(-119.05,47.08),(-119.32,46.83),(-119.02,46.25)],
+    [(-116.23,48.14),(-116.56,47.98),(-116.82,47.76),(-117.03,47.69),
+     (-117.43,47.66),(-117.85,47.75),(-118.17,47.88),(-118.7,47.89),(-118.99,47.96),(-119.62,47.94)],
+    [(-118.22,46.59),(-118.6,46.57),(-119.02,46.25),(-118.94,46.04)],
+    [(-119.96,46.83),(-119.55,46.66),(-119.32,46.83)]]
+for line in branches:
     cv2.polylines(spill,[project(line)],False,1)
 def distance(layer):
     return cv2.distanceTransform(1-layer,cv2.DIST_L2,5)
-# Offset spillways so only the main river network retains water after retreat.
 # Vary cross sections with the local valley shape. Preserve a continuous
 # thalweg but avoid parallel, constant-width strips on either bank.
 valley=np.clip((blur(relief,6)-relief)/440,-.4,.5)
 width=np.clip(1+.23*valley+texture*.009,.67,1.46)
 channel=blur(distance(river),.78)/width
-coulee=blur(distance(spill),1.25)/width+4
-g=np.minimum(255,14*blur(np.minimum(channel,coulee),.56))
+g=np.minimum(255,14*blur(channel,.56))
+
+# Glacial Lake Missoula: connected low ground upstream of the Clark Fork
+# ice dam. Close the western outlet before tracing the high-water contour.
+valleys=np.zeros_like(spill)
+for arm in [
+    [(-116.23,48.14),(-115.92,48.08),(-115.6,47.91),(-115.34,47.59),
+     (-114.88,47.45),(-114.78,47.30),(-114.47,47.01),(-114,46.87),(-113.59,46.72)],
+    [(-114.88,47.45),(-114.58,47.37),(-114.15,47.52),(-114.11,47.92)],
+    [(-114,46.87),(-114.08,46.54),(-114.12,46.25)]]:
+    cv2.polylines(valleys,[project(arm)],False,1)
+radius=np.clip((lon+116.24)*32,4,23)
+_,pools=cv2.connectedComponents(((relief<1280)&(distance(valleys)<radius)).astype('uint8'))
+mx,mz=project([(-114,46.87)])[0]
+assert pools[mz,mx]!=0
+lake=blur(cv2.dilate((pools==pools[mz,mx]).astype(float),np.ones((3,3),'uint8')),1.1)
+# Route from the dam through the Spokane valley, splitting across the
+# plateau and converging at Wallula Gap. Include only downstream Columbia
+# reaches, not every tributary in the geographic river mask.
+route=spill.copy()
+for line in [
+    [(-118.02,47.5),(-118.21,47.25),(-118.44,47.09),(-118.28,46.96)],
+    [(-118.66,47.17),(-118.82,46.95),(-118.92,46.66),(-119.14,46.5)],
+    [(-118.7,47.89),(-118.56,47.68),(-118.49,47.36)]]:
+    cv2.polylines(route,[project(line)],False,1)
+cv2.polylines(route,[project([(-120.09,47.31),(-120.02,47.05),(-119.96,46.83)])],False,1)
+outlet=[(-118.94,46.04),(-119.32,45.93),(-119.68,45.88),(-120.22,45.73),
+        (-120.7,45.7),(-121.18,45.62),(-121.52,45.71),(-121.94,45.64),
+        (-122.37,45.56),(-122.76,45.72),(-122.83,46.10),(-123.2,46.17),(-124.08,46.26)]
+cv2.polylines(route,[project(outlet)],False,1)
+route|=river & (distance(route)<11)
+dist,nearest=distance_transform_edt(1-route,return_indices=True)
+source=np.zeros_like(route)
+sx,sz=project([branches[4][0]])[0]
+source[sz,sx]=1
+travel=arrival(dist<2,source>0)[tuple(nearest)]
+assert travel[tuple(project([outlet[-1]])[0][::-1])]<1.1
+# Broad, low Pasco Basin ponds behind the constriction. Compress the
+# inundation on high ground and at the gorge, retaining a linked core.
+pasco=np.exp(-((lon+119.14)/.51)**2-((lat-46.38)/.28)**2)
+spread=(5+5*np.clip((lon+121)/2,0,1)+16*pasco)*width
+bank=np.maximum(0,relief-blur(relief,8))/260
+capacity=np.clip(1-(dist/spread)**1.5-bank*np.minimum(1,dist/5),0,1)
+islands=np.clip((relief-blur(relief,4)-25)/70,0,1)*np.clip((dist-1)/4,0,1)
+capacity=blur(capacity*(1-islands),.93)
+delay=blur(np.clip(travel+.045*dist/spread,0,1),1.4)
+# Concentrate bedrock incision in established canyons rather than cutting
+# every inundated lowland to the same depth. Cross sections follow local
+# valley relief; the flat bottom breaks sharply into receding basalt walls.
+def gorge(line,radius):
+    axis=np.zeros_like(route)
+    cv2.polylines(axis,[project(line)],False,1)
+    d=blur(distance(axis),.75)/(radius*np.clip(1+valley*.55+texture*.005,.75,1.24))
+    bank=np.clip((d-.35)/.72,0,1)
+    return (1-bank*bank*(3-2*bank))*(.78+.22*np.clip(valley*4,0,1))
+
+# The lower coulee below Dry Falls and the cataract at Palouse Falls
+# retain a step across the channel, not a drop along both banks.
+dry=np.clip((47.615-lat)*42+.18*texture/30,0,1)
+falls=np.clip((46.68-lat)*48,0,1)
+canyon=np.maximum.reduce([gorge(grand,4.9)*(.61+.39*dry),
+                          gorge(moses,3.9)*.82,gorge(palouse,3.5)*(.48+.52*falls)])
+# Wallula Gap and the Columbia Gorge already have graded riverbeds.
+# Narrow their banks along the actual river, preserving the water level.
+wallula=np.exp(-((lon+118.96)/.17)**2-((lat-46.02)/.135)**2)
+gorge_reach=np.clip((lon+122.5)*3,0,1)*np.clip((-lon-120.78)*3,0,1)
+gorge_reach*=np.exp(-((lat-45.65)/.3)**2)
+constriction=np.maximum(wallula,gorge_reach)
+g+=constriction*(np.clip((g-24)*2.5+20,0,255)-g)
+# Inundation is not equivalent to stripping: the Pasco Basin ponded
+# behind Wallula Gap and retained deposits. Leave loess islands between
+# the more deeply swept channels. Encode stripping below 192, incision
+# above it, keeping alpha high enough to preserve RGB on canvas.
+roughness=blur(relief,5)-relief
+scour=np.clip(.76+roughness/230+texture*.013,.15,1)
+scour*=1-.83*pasco
+scour=np.maximum(scour,np.maximum(constriction,blur((canyon>0).astype(float),1.6)))
+profile=128+64*scour+63*canyon
+flood=np.stack([delay,capacity,lake,profile/255],axis=2)
+Image.fromarray(np.rint(flood*255).astype('uint8')).save(out/'columbia-missoula.png')
 # No Columbia drainage crosses the Puget Lowland. Reuse that part of the
 # channel field for bathymetry rather than binding a second regional atlas.
 g=np.where(salish,255*(1-inlet),g)

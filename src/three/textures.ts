@@ -371,6 +371,7 @@ export class AssetLibrary {
   crust!: THREE.Texture
   columbia!: THREE.Texture
   iceHistory!: THREE.Texture
+  missoula!: THREE.Texture
   geography!: THREE.Texture
   fractures!: THREE.Texture
   waterNormal!: THREE.Texture
@@ -400,9 +401,10 @@ export class AssetLibrary {
       })
     this.columbia=regionalField('flows')
     this.iceHistory=regionalField('ice')
+    this.missoula=regionalField('missoula')
     this.geography=regionalField('geography')
     this.fractures=regionalField('cracks')
-    for(const field of [this.columbia,this.geography,this.fractures,this.iceHistory]){
+    for(const field of [this.columbia,this.geography,this.fractures,this.iceHistory,this.missoula]){
       field.flipY=false
       field.generateMipmaps=false
       field.minFilter=THREE.LinearFilter
@@ -501,7 +503,7 @@ export class AssetLibrary {
         if (texture) textures.add(texture)
       }
     }
-    for (const texture of [this.puff, this.crust, this.columbia, this.geography, this.fractures, this.iceHistory, this.waterNormal, this.cloud, this.cloudField]) {
+    for (const texture of [this.puff, this.crust, this.columbia, this.geography, this.fractures, this.iceHistory, this.missoula, this.waterNormal, this.cloud, this.cloudField]) {
       if (texture) textures.add(texture)
     }
     for (const texture of textures) texture.dispose()
